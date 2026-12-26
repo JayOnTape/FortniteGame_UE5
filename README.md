@@ -9,7 +9,7 @@ If you use this for anything, credit me.
 This is a fork of the incomplete **"Fortnite UE5 Remake"** by **[Project164]([https://github.com/4sval/FModel](https://github.com/Titox122))** that fixes a lot of the issues with the original project and adds some polish, nothing too major! I am still working on it as of now, so there aren't any changes right now.
 
 ## What's the difference between the original and this?
-So far this fork only adds sprinting, crouching, a ton of animations and a fixed main player skeleton, improved animation blueprint, fixed materials and landscape for Athena_Terrain.
+So far this fork only adds sprinting, crouching, a ton of animations, a fixed player skeleton and a improved animation blueprint.
 
 # Credits:
 
@@ -30,14 +30,6 @@ So far this fork only adds sprinting, crouching, a ton of animations and a fixed
       </a>
       <br />
       <b>Reflection Plugin</b>
-    </td>
-    <td align="center">
-      <a href="https://github.com/jasn7135">
-        <img src="https://github.com/jasn7135.png" width="100px;" alt="jasn7135 Profile"/><br />
-        <sub><b>jasn7135</b></sub>
-      </a>
-      <br />
-      <b>Fortnite Heightmaps</b>
     </td>
   </tr>
 </table>
