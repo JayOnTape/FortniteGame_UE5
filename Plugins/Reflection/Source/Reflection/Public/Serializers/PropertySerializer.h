@@ -61,7 +61,7 @@ public:
 };
 
 /* Use to handle differentiating formats produced by UEParse */
-inline bool PassthroughPropertyHandler(FProperty* Property, const FString& PropertyName, void* PropertyValue, const TSharedPtr<FJsonObject>& Properties, UPropertySerializer* PropertySerializer, UObject* OptionalOuter = nullptr) {
+inline bool PassthroughPropertyHandler(FProperty* Property, const FString& PropertyName, void* PropertyValue, const TSharedPtr<FJsonObject>& Properties, UPropertySerializer* PropertySerializer) {
 	/* Handles static arrays in the format of: PropertyName[Index] */
 	if (Property->ArrayDim != 1) {
 		/* Sized to the property and never grown past it. A static array lives inside the object
@@ -73,29 +73,19 @@ inline bool PassthroughPropertyHandler(FProperty* Property, const FString& Prope
 		TArray<TSharedPtr<FJsonValue>> ArrayElements;
 		ArrayElements.SetNum(Property->ArrayDim);
 
-		// UEParse also emits fixed arrays as a single JSON array. Missing entries are
-		// inherited defaults, not zero values.
-		if (const TSharedPtr<FJsonValue> Whole = Properties->TryGetField(PropertyName)) {
-			if (Whole->Type == EJson::Array) {
-				const auto& Values = Whole->AsArray();
-				for (int32 Index = 0; Index < FMath::Min(Values.Num(), Property->ArrayDim); ++Index) {
-					ArrayElements[Index] = Values[Index];
-				}
-			} else {
-				ArrayElements[0] = Whole;
-			}
-		}
-
 		/* Finds array elements with the format: PropertyName[Index] and sets them properly into an array */
 		for (const auto& Pair : Properties->Values) {
 			const FString Key = JsonKeyToString(Pair.Key);
 			const TSharedPtr<FJsonValue> Value = Pair.Value;
 
-			/* If it doesn't start with the same property name */
-			if (!Key.StartsWith(PropertyName + TEXT("[")) || !Key.EndsWith(TEXT("]"))) continue;
+			/* Only this property's own keys: the bare name, or the name with an index after it.
+			 * A bare prefix also answers to longer properties that begin with this one's name,
+			 * PrimaryFireSound1P and PrimaryFireSoundFadeOutTime for PrimaryFireSound, and with no
+			 * index of their own those landed on element 0 over the real one. */
+			if (Key != PropertyName && !Key.StartsWith(PropertyName + TEXT("["))) continue;
 
 			/* By default, it should be 0 */
-			int32 CurrentArrayIndex = INDEX_NONE;
+			int32 CurrentArrayIndex = 0;
 
 			/* If it is formatted like PropertyName[Index] */
 			if (Key.Contains("[") && Key.Contains("]")) {
@@ -105,9 +95,7 @@ inline bool PassthroughPropertyHandler(FProperty* Property, const FString& Prope
 				if (Key.FindChar('[', OpenBracketPos) && Key.FindChar(']', CloseBracketPos) && CloseBracketPos > OpenBracketPos) {
 					FString IndexStr = Key.Mid(OpenBracketPos + 1, CloseBracketPos - OpenBracketPos - 1);
 					
-					if (!IndexStr.IsEmpty() && IndexStr.IsNumeric() && !IndexStr.StartsWith(TEXT("-"))) {
-						CurrentArrayIndex = FCString::Atoi(*IndexStr);
-					}
+					CurrentArrayIndex = FCString::Atoi(*IndexStr);
 				}
 			}
 
@@ -128,12 +116,11 @@ inline bool PassthroughPropertyHandler(FProperty* Property, const FString& Prope
 			TSharedPtr<FJsonValue> ArrayJsonElement = ArrayElements[ArrayIndex];
 
 			/* Check to see if it's null */
-			if (!ArrayJsonElement.IsValid()) continue;
-			if (ArrayJsonElement->IsNull() && !CastField<FObjectPropertyBase>(Property)) continue;
+			if (ArrayJsonElement == nullptr || ArrayJsonElement->IsNull()) continue;
 			
 			const TSharedRef<FJsonValue> ArrayJsonValue = ArrayJsonElement.ToSharedRef();
 
-			PropertySerializer->DeserializePropertyValue(Property, ArrayJsonValue, ArrayPropertyValue, OptionalOuter);
+			PropertySerializer->DeserializePropertyValue(Property, ArrayJsonValue, ArrayPropertyValue);
 		}
 
 		return true;

@@ -48,6 +48,9 @@ public:
 	 * can be reflected without retyping its path. 4.26 is where both menus became tool menus */
 #if !UE4_25_BELOW
 	void RegisterAssetContextMenu();
+
+	/* Fills the right click submenu with the tools that read a part of whatever is selected */
+	static void BuildToolsSubMenu(class UToolMenu* Menu);
 #endif
 
 #if ENGINE_UE4
@@ -55,10 +58,7 @@ public:
 	void UE4CloudRegister(FToolBarBuilder& Builder);
 #endif
 
-	/* Checks if Reflection is fit to function */
-	void IsFitToFunction(TFunction<void(bool)> OnResponse);
-	
-	/* Checks if Reflection is fit to function, then called Import */
+	/* Opens the window the paths are typed into */
 	void ImportAction();
 
 	/* Asks for asset paths, or for a JSON file when bypassed */
@@ -69,14 +69,4 @@ public:
 	static TSharedRef<SWidget> CreateCloudMenuDropdown();
 
 	static bool IsToolBarVisible();
-
-protected:
-	/* Wait for Cloud to Initialize */
-	void HandleCloudWaiting();
-
-	FTimerHandle WaitForCloudTimer;
-	int32 CloudDotCount = 0;
-
-	void WaitForCloudTimerCallback();
-	void CancelWaitForCloudTimer();
 };

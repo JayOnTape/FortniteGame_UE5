@@ -66,6 +66,13 @@ bool IBlendSpaceImporter::Import() {
 
 	/* Ensure internal state is refreshed after adding all samples */
 	BlendSpace->ValidateSampleData();
+
+#if ENGINE_UE5
+	/* The export carries the cooked game's grid and triangulation, which this editor never rebuilds
+	 * on load: left as they came, the blend space samples nothing at runtime until it is opened in
+	 * Persona, which is what lays them out again. Lay them out here instead, the way Persona would. */
+	BlendSpace->ResampleData();
+#endif
 	BlendSpace->MarkPackageDirty();
 	BlendSpace->PostEditChange();
 	BlendSpace->PostLoad();

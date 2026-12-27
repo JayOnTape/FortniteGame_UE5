@@ -18,9 +18,8 @@ bool TToolImportFolder::Execute(const FString& InitialFolder, const bool bUseCli
 	}
 
 	/* Nothing here goes through the reflect button, so this is where the project name gets fetched */
+	/* Cancelled, which is the reader saying they are done waiting */
 	if (!Cloud::EnsureMetadataBlocking()) {
-		SpawnPrompt("Reflect Folder", "Cloud didn't say which project it has loaded, so paths can't be resolved.");
-
 		return false;
 	}
 
@@ -39,6 +38,12 @@ bool TToolImportFolder::Execute(const FString& InitialFolder, const bool bUseCli
 		return false;
 	}
 
+	Run(Paths, AllowedTypes);
+
+	return false;
+}
+
+void TToolImportFolder::Run(const TArray<FString>& Paths, const TSet<FString>& AllowedTypes) {
 	int32 Reflected = 0;
 	int32 Attempted = 0;
 	int32 Filtered = 0;
@@ -88,6 +93,4 @@ bool TToolImportFolder::Execute(const FString& InitialFolder, const bool bUseCli
 	);
 
 	FImportIssues::Finish();
-
-	return false;
 }

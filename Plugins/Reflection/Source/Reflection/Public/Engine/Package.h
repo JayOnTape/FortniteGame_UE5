@@ -1,4 +1,4 @@
-/* Copyright Reflection Contributors 2024-2026 */
+﻿/* Copyright Reflection Contributors 2024-2026 */
 
 #pragma once
 
@@ -13,8 +13,8 @@
 #if ENGINE_UE5
 #include "StaticMeshCompiler.h"
 
-/* Skeletal meshes build asynchronously the same way static ones do, from 5.0 on */
-#if ENGINE_UE5
+/* Skeletal meshes build asynchronously the same way static ones do, from 5.1 on */
+#if UE5_1_BEYOND
 #include "SkinnedAssetCompiler.h"
 #include "Engine/SkeletalMesh.h"
 #endif
@@ -28,6 +28,7 @@
 #endif
 #include "VectorField/VectorFieldStatic.h"
 #include "UObject/ObjectRedirector.h"
+#include "UObject/CoreRedirects.h"
 
 #include "Utilities/ContentBrowser.h"
 #include "Utilities/Dialog.h"
@@ -82,6 +83,27 @@ T* LoadObjectByPath(const FString& InPath) {
 		return Cast<T>(ResolveRedirector(Found));
 	}
 
+	/* A native type that moved between modules is still named by its old /Script path in exports. The
+	 * engine finds it through its class, struct and enum redirects, which a lookup by plain object name
+	 * never consults, and there is no package on disk for the load below to fall back on. */
+	if (Path.StartsWith(TEXT("/Script/"))) {
+		const FCoreRedirectObjectName Named(Path);
+
+		for (const ECoreRedirectFlags Kind : { ECoreRedirectFlags::Type_Class, ECoreRedirectFlags::Type_Struct, ECoreRedirectFlags::Type_Enum }) {
+			const FCoreRedirectObjectName Moved = FCoreRedirects::GetRedirectedName(Kind, Named);
+
+			if (Moved == Named) {
+				continue;
+			}
+
+			if (UObject* Found = FindObject<UObject>(nullptr, *Moved.ToString())) {
+				return Cast<T>(Found);
+			}
+		}
+
+		return nullptr;
+	}
+
 	const FString PackageName = FPackageName::ObjectPathToPackageName(Path);
 
 	/* DoesPackageExist asserts rather than answering when it dislikes what it is handed, in two
@@ -112,9 +134,18 @@ T* LoadObjectByPath(const FString& InPath) {
 
 inline void SavePackage(UPackage* Package) {
 	const FString PackageName = Package->GetName();
-	const FString PackageFileName = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
+
+	/* A level is written with an extension of its own, and the loader finds a package by it */
+	const FString PackageFileName = FPackageName::LongPackageNameToFilename(PackageName,
+		Package->ContainsMap() ? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension());
 
 #if ENGINE_UE5
+	/* Saving only ever adds PKG_ContainsNoAsset to the flags the package was loaded with, never takes it
+	 * away. A package once saved empty by a failed import keeps the flag through every later import that
+	 * does build the asset, and the asset registry then hides an asset that is sitting right there. The
+	 * save puts it back if the package really is empty. */
+	Package->ClearPackageFlags(PKG_ContainsNoAsset);
+
 	FSavePackageArgs SaveArgs; {
 		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
 		SaveArgs.Error = GError;
@@ -147,7 +178,10 @@ inline bool HandleAssetCreation(UObject* Asset, UPackage* Package, const bool bB
 	}
 
 	FAssetRegistryModule::AssetCreated(Asset);
-	if (!Asset->MarkPackageDirty()) return false;
+
+	/* Answers no while the editor is playing, loading, undoing or reloading, which says nothing
+	 * about the asset. Taken as a failure it threw away every import made during PIE. */
+	Asset->MarkPackageDirty();
 
 	Package->SetDirtyFlag(true);
 
@@ -186,7 +220,7 @@ inline bool HandleAssetCreation(UObject* Asset, UPackage* Package, const bool bB
 
 	/* Same story for a skeletal mesh, and worse: its PostLoad starts a second async build while
 	 * the first is still running, which trips the build task's own idle check */
-#if ENGINE_UE5
+#if UE5_1_BEYOND
 	if (USkeletalMesh* SkeletalMesh = Cast<USkeletalMesh>(Asset)) {
 		if (SkeletalMesh->IsCompiling()) {
 			FSkinnedAssetCompilingManager::Get().FinishCompilation({ SkeletalMesh });

@@ -10,6 +10,8 @@ public class FortniteGameTarget : TargetRules
 		Type = TargetType.Game;
 		DefaultBuildSettings = BuildSettingsVersion.V4;
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_3;
+
+		WindowsPlatform.CompilerVersion = "14.38.33130";
 		ExtraModuleNames.Add("FortniteGame");
 	}
 }

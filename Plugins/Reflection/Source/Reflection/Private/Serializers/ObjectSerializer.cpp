@@ -1,6 +1,9 @@
-/* Copyright Reflection Contributors 2024-2026 */
+﻿/* Copyright Reflection Contributors 2024-2026 */
 
 #include "Serializers/ObjectSerializer.h"
+
+#include "Tracks/MovieScenePropertyTrack.h"
+#include "Engine/Package.h"
 
 #include "Animation/AnimNodeBase.h"
 #include "Animation/WidgetAnimation.h"
@@ -17,8 +20,6 @@
 #include "Utilities/Containers.h"
 #include "Components/ExponentialHeightFogComponent.h"
 #include "Components/PostProcessComponent.h"
-#include "Components/DirectionalLightComponent.h"
-#include "Misc/ScopeExit.h"
 #include "Components/BrushComponent.h"
 #include "Engine/Brush.h"
 #include "Engine/Properties.h"
@@ -39,6 +40,8 @@
 #include "StaticMeshAttributes.h"
 #endif
 #include "StaticMeshResources.h"
+#include "Components/SplineMeshComponent.h"
+#include "AssetRegistry/AssetRegistryModule.h"
 #include "Misc/Parse.h"
 #include "Settings/Runtime.h"
 
@@ -68,14 +71,47 @@ void UObjectSerializer::SetupExports(const TArray<TSharedPtr<FJsonValue>>& InObj
  * the second case: RootComponent0 on a foliage actor is made by the actor's own constructor, and
  * the export naming it is naming the thing that is there rather than asking for another. */
 namespace {
-	UObject* AlreadyThere(UObject* Outer, const FName Named) {
+	UObject* AlreadyThere(UObject* Outer, const FName Named, const UClass* Wanted) {
 		if (Outer == nullptr || Named.IsNone()) return nullptr;
 
-		return StaticFindObjectFast(UObject::StaticClass(), Outer, Named);
+		UObject* Standing = StaticFindObjectFast(UObject::StaticClass(), Outer, Named);
+
+		if (Standing == nullptr) return nullptr;
+
+		/* A default subobject is the native constructor's, class and all, and cannot be moved out of the way: a
+		 * second object under its name is fatal. The export's class can differ when the build it came from made
+		 * that component as another type, and what both share is still filled in. */
+		if (Wanted != nullptr && !Standing->IsA(Wanted) && Standing->IsDefaultSubobject()) {
+			UE_LOG(LogReflection, Warning, TEXT("\"%s\" is a %s here and a %s in the export; it is a default subobject, so it stays what the native class makes"), *Named.ToString(), *Standing->GetClass()->GetName(), *Wanted->GetName());
+
+			return Standing;
+		}
+
+		/* There under that name, and not the thing the export is talking about. */
+		if (Wanted != nullptr && !Standing->IsA(Wanted)) {
+			MoveToTransientPackageAndRename(Standing);
+
+			return nullptr;
+		}
+
+		return Standing;
 	}
 
 	bool CanBeMade(const UClass* Class, const FString& Named, const FString& Type) {
 		if (Class == nullptr) return false;
+
+		/* A class is found, never made. */
+		if (Class->IsChildOf(UClass::StaticClass())) {
+			UE_LOG(LogReflection, Error, TEXT("\"%s\" is written as a %s and this build has no class of that name, so nothing was made for it"), *Named, *Type);
+
+			FImportIssues::Report(
+				EImportIssue::MissingClass,
+				FString::Printf(TEXT("\"%s\" could not be made"), *Named),
+				FString::Printf(TEXT("The export says it is a %s and this build has no class of that name. What is left to go on names a class rather than an object, and a class is not something that can be made: it would come out with no parent and no default object and take a later compile down with it. Nothing was put in its place and the rest of the import carried on."), *Type)
+			);
+
+			return false;
+		}
 
 		if (!Class->HasAnyClassFlags(CLASS_Abstract)) return true;
 
@@ -91,45 +127,140 @@ namespace {
 	}
 }
 
-UObject* UObjectSerializer::SpawnExport(FUObjectExport* Export, const bool bOnlySerialize) {
-	if (!Export || Export->IsJsonInvalid()) return nullptr;
-	if (!bOnlySerialize) {
-		if (Export->Object != nullptr) return Export->Object;
-	}
+namespace {
+	/* The exports part way through being made, innermost last. */
+	TArray<FUObjectExport*> GBeingMade;
 
-	const UClass* Class = Export->GetClass();
+	/* Marks one as being made for as long as the call making it is running. */
+	struct FSpawnScope {
+		explicit FSpawnScope(FUObjectExport* InExport) : Export(InExport) { GBeingMade.Add(Export); }
 
+		~FSpawnScope() { GBeingMade.Remove(Export); }
+
+		FUObjectExport* Export;
+	};
+
+	const UClass* GetClassToMake(FUObjectExport* Export) {
 #if ENGINE_UE5
-	/* UE5's CommonUI has no UCommonWidgetSwitcher of its own, so the export resolves to no class at all and
-	   the widget is never made. CommonUILegacy carries the original under its own name, and made as that one
-	   it still behaves the way the asset was authored against. */
-	if (Export->GetType() == TEXT("CommonWidgetSwitcher")) {
-		if (const UClass* LegacyClass = FindClassByType(TEXT("CommonWidgetSwitcherLegacy"))) {
-			Class = LegacyClass;
+		/* UE5's CommonUI has no UCommonWidgetSwitcher of its own, so the export resolves to no class at all and
+		   the widget is never made. CommonUILegacy carries the original under its own name, and made as that one
+		   it still behaves the way the asset was authored against. */
+		if (Export->GetType() == TEXT("CommonWidgetSwitcher")) {
+			if (const UClass* LegacyClass = FindClassByType(TEXT("CommonWidgetSwitcherLegacy"))) {
+				return LegacyClass;
+			}
 		}
-	}
 #endif
+
+		return Export->GetClass();
+	}
+
+	FString GetObjectNameToMake(FUObjectExport* Export, const UClass* Class) {
+		FString ObjectName = Export->GetName().ToString();
+
+		if (Class->IsChildOf(UWidgetAnimation::StaticClass())) {
+			ObjectName.Split("_INST", &ObjectName, nullptr, ESearchCase::CaseSensitive);
+		}
+
+		return ObjectName;
+	}
+
+	/* Made in the outer its whole path names, and only there.
+	 *
+	 * Nothing is read into it here, and nothing is said when it cannot be made: the call further up
+	 * that is making it does both, and finding an object already there it only fills it in. */
+	void MakeAheadOfOuter(FUObjectExportContainer* Container, FUObjectExport* Export) {
+		const UClass* Class = GetClassToMake(Export);
+
+		if (Container == nullptr || Class == nullptr) return;
+		if (Class->IsChildOf(UClass::StaticClass()) || Class->HasAnyClassFlags(CLASS_Abstract)) return;
+
+		const TArray<FName> TreeSegments = Export->GetOuterTreeSegments(true);
+
+		if (TreeSegments.Num() == 0) return;
+
+		const FUObjectExport* OuterExport = Container->FindByTreeSegment(TreeSegments);
+		UObject* ObjectOuter = OuterExport->IsJsonValid() ? OuterExport->Object : nullptr;
+
+		if (ObjectOuter == nullptr) return;
+		if (Class->ClassWithin != nullptr && !ObjectOuter->IsA(Class->ClassWithin)) return;
+
+		const FName Named = StringToName(GetObjectNameToMake(Export, Class));
+
+		if (UObject* Standing = AlreadyThere(ObjectOuter, Named, Class)) {
+			Export->Object = Standing;
+
+			return;
+		}
+
+		EObjectFlags Flags = RF_Public | RF_Transactional;
+
+		if (Export->Has("Flags")) {
+			Flags = ParseObjectFlags(Export->GetString("Flags"));
+		}
+
+		Export->Object = NewObject<UObject>(ObjectOuter, ToNewObjectClass(Class), Named, Flags);
+	}
+}
+
+UObject* UObjectSerializer::SpawnExport(FUObjectExport* Export, const bool bOnlySerialize) {
+	if (Export == nullptr) return nullptr;
+
+	/* Said not to be built. DeserializeExport honours this and this did not, so a reference naming
+	 * such an export built it anyway. Answered with whatever there is instead.
+	 *
+	 * Unless the caller only wants it read into, which is how the templated importer fills the asset
+	 * it just made. */
+	if (!bOnlySerialize && ExportsToNotDeserialize.Contains(Export->GetName().ToString())) {
+		if (Export->Object == nullptr) {
+			if (UObject** Standing = ConstructedObjects.Find(Export->GetName().ToString())) {
+				Export->Object = *Standing;
+			}
+		}
+
+		return Export->Object;
+	}
+
+	/* Already being made further up the stack, so what there is of it is all there is to give.
+	 *
+	 * Unless there is nothing of it yet because it is still looking for its outer, and the outer it
+	 * went to make is the one asking. A movie scene makes its sections before its tracks, a section
+	 * makes the track it lives in, and the track's own list of sections names the one that made it:
+	 * handed nothing, the track keeps nothing and the section is never part of it. The outer is
+	 * there by now, so the object is made in it here and left for the call that started it to fill. */
+	if (GBeingMade.Contains(Export)) {
+		if (Export->Object == nullptr) {
+			MakeAheadOfOuter(PropertySerializer->ExportsContainer, Export);
+		}
+
+		return Export->Object;
+	}
+
+	const FSpawnScope BeingMade(Export);
+
+	if (!bOnlySerialize) {
+		if (Export->Object != nullptr) return nullptr;
+	}
+
+	const UClass* Class = GetClassToMake(Export);
 
 	if (!Class) return nullptr;
 
 	const FString Outer = GetOuterFromObjectOuter(Export->JsonObject->TryGetField(TEXT("Outer")));
 	UObject* ObjectOuter = nullptr;
 
-	/* Find the outer */
-	if (FUObjectExport* OuterExport = PropertySerializer->ExportsContainer->Find(Outer); !Outer.IsEmpty() && OuterExport->JsonObject.IsValid()) {
-		if (OuterExport->Object == nullptr) {
-			SpawnExport(OuterExport);
-		}
-		
-		ObjectOuter = OuterExport->Object;
-	}
+	/* Find the outer using the tree segment
+	 *
+	 * The whole way down first, and the names below only when it misses. A name is not one thing:
+	 * a widget's animations each keep a MovieScene2DTransformTrack_0, and asked by name the first
+	 * of them answers for all. Looking was never harmless either, since what it finds it makes.
+	 * One animation's section made another animation's track that way, which made that one's
+	 * movie scene and then the animation above it from underneath, and the animation asking
+	 * after its own movie scene, still part way made, was given nothing and kept nothing. */
+	const TArray<FName> TreeSegments = Export->GetOuterTreeSegments(true);
 
-	/* Find the blueprint outer */
-	if (!Outer.IsEmpty()) {
-		FString PotentialBPName;
-		Outer.Split("_C", &PotentialBPName, nullptr, ESearchCase::CaseSensitive, ESearchDir::FromEnd);
-		
-		if (FUObjectExport* OuterExport = PropertySerializer->ExportsContainer->Find(PotentialBPName); OuterExport->JsonObject.IsValid() && !IsEmpty(OuterExport->JsonObject->Values)) {
+	if (TreeSegments.Num() > 0) {
+		if (FUObjectExport* OuterExport = PropertySerializer->ExportsContainer->FindByTreeSegment(TreeSegments); OuterExport->IsJsonValid() && !IsEmpty(OuterExport->JsonObject->Values)) {
 			if (OuterExport->Object == nullptr) {
 				SpawnExport(OuterExport);
 			}
@@ -139,16 +270,31 @@ UObject* UObjectSerializer::SpawnExport(FUObjectExport* Export, const bool bOnly
 			}
 		}
 	}
-	
-	/* Find the outer using the tree segment */
-	const TArray<FName> TreeSegments = Export->GetOuterTreeSegments(true);
 
-	if (TreeSegments.Num() > 0) {
-		if (FUObjectExport* OuterExport = PropertySerializer->ExportsContainer->FindByTreeSegment(TreeSegments); OuterExport->IsJsonValid() && !IsEmpty(OuterExport->JsonObject->Values)) {
+	/* Find the outer */
+	const bool bWalkedToOuter = ObjectOuter != nullptr;
+
+	/* Never itself, which is what a name alone hands back when an object is called what its outer is */
+	if (!bWalkedToOuter) {
+		if (FUObjectExport* OuterExport = PropertySerializer->ExportsContainer->FindOther(FName(*Outer), Export); !Outer.IsEmpty() && OuterExport->JsonObject.IsValid()) {
 			if (OuterExport->Object == nullptr) {
 				SpawnExport(OuterExport);
 			}
-		
+
+			ObjectOuter = OuterExport->Object;
+		}
+	}
+
+	/* Find the blueprint outer */
+	if (!bWalkedToOuter && !Outer.IsEmpty()) {
+		FString PotentialBPName;
+		Outer.Split("_C", &PotentialBPName, nullptr, ESearchCase::CaseSensitive, ESearchDir::FromEnd);
+
+		if (FUObjectExport* OuterExport = PropertySerializer->ExportsContainer->Find(PotentialBPName); OuterExport->JsonObject.IsValid() && !IsEmpty(OuterExport->JsonObject->Values)) {
+			if (OuterExport->Object == nullptr) {
+				SpawnExport(OuterExport);
+			}
+
 			if (OuterExport->Object) {
 				ObjectOuter = OuterExport->Object;
 			}
@@ -166,15 +312,37 @@ UObject* UObjectSerializer::SpawnExport(FUObjectExport* Export, const bool bOnly
 	}
 
 	if (!Export->Object) {
-		FString ObjectName = Export->GetName().ToString();
-
-		if (Class->IsChildOf(UWidgetAnimation::StaticClass())) {
-			ObjectName.Split("_INST", &ObjectName, nullptr, ESearchCase::CaseSensitive);
-		}
-
+		const FString ObjectName = GetObjectNameToMake(Export, Class);
 		const FName Named = StringToName(ObjectName);
 
-		if (UObject* Standing = AlreadyThere(ObjectOuter, Named)) {
+		/* Only made where its kind is allowed to live.
+		 *
+		 * An outer named as a generated class is taken back to the blueprint above, which is right for
+		 * a widget tree and wrong for a function: a function lives in the class, and the engine calls
+		 * one made anywhere else fatal rather than handing it back. That class is the compiler's to
+		 * fill in, so a function the export names is left for it. */
+		if (ObjectOuter != nullptr && Class->ClassWithin != nullptr && !ObjectOuter->IsA(Class->ClassWithin)) {
+			/* A function of a blueprint is expected here and is no loss: the graph it was compiled from is rebuilt, and the
+			 * compiler makes the function again from that, an event's stub included. Only anything else left out is worth
+			 * saying. */
+			if (Class->IsChildOf(UFunction::StaticClass()) && ObjectOuter->IsA<UBlueprint>()) {
+				UE_LOG(LogReflection, Verbose, TEXT("\"%s\" is a function of %s, left for the compiler to make from the graph"), *ObjectName, *ObjectOuter->GetFullName());
+
+				return nullptr;
+			}
+
+			UE_LOG(LogReflection, Error, TEXT("\"%s\" is a %s, which has to live in a %s, and its outer is %s, so nothing was made for it"), *ObjectName, *Class->GetName(), *Class->ClassWithin->GetName(), *ObjectOuter->GetFullName());
+
+			FImportIssues::Report(
+				EImportIssue::Data,
+				FString::Printf(TEXT("\"%s\" could not be made"), *ObjectName),
+				FString::Printf(TEXT("A %s can only be made inside a %s, and the outer this export resolved to is %s. Making it there would stop the editor, so nothing was put in its place and the rest of the import carried on."), *Class->GetName(), *Class->ClassWithin->GetName(), *ObjectOuter->GetFullName())
+			);
+
+			return nullptr;
+		}
+
+		if (UObject* Standing = AlreadyThere(ObjectOuter, Named, Class)) {
 			Export->Object = Standing;
 		} else if (CanBeMade(Class, ObjectName, Export->GetType().ToString())) {
 			Export->Object = NewObject<UObject>(ObjectOuter, ToNewObjectClass(Class), Named, Flags);
@@ -189,44 +357,27 @@ UObject* UObjectSerializer::SpawnExport(FUObjectExport* Export, const bool bOnly
 	
 	DeserializeObjectProperties(Export->GetProperties(), Export->Object);
 
-	{ /* PaperSprite handles */
-		static const UClass* Sprites = FindObject<UClass>(nullptr, TEXT("/Script/Paper2D.PaperSprite"));
+	/* What a track drives, said the way this engine says it.
+	 *
+	 * 4.26 moved the property name and path into a binding of their own and left the two it
+	 * replaced behind as deprecated. An export written before that names the old pair, which
+	 * lands on the deprecated fields and leaves the binding empty: the track then drives
+	 * nothing and the editor shows it as None.
+	 *
+	 * Loading a package upgrades one to the other. Nothing is loaded here, so it is done the
+	 * same way the upgrade does it, through the call both sides have always had. */
+	if (UMovieScenePropertyTrack* PropertyTrack = Cast<UMovieScenePropertyTrack>(Export->Object)) {
+		const FUObjectJsonValueExport Said = Export->GetPropertiesAsValue();
 
-		if (Sprites != nullptr && Export->Object != nullptr && Export->Object->IsA(Sprites)) {
-			UObject* Cut = Export->Object;
+		if (Said.Has(TEXT("PropertyName")) || Said.Has(TEXT("PropertyPath"))) {
+			const FString Named = Said.GetString(TEXT("PropertyName"));
+			const FString Path = Said.GetString(TEXT("PropertyPath"));
 
-			const FObjectPropertyBase* Sheet = FindFProperty<FObjectPropertyBase>(Sprites, TEXT("BakedSourceTexture"));
-			const FSoftObjectProperty* From = FindFProperty<FSoftObjectProperty>(Sprites, TEXT("SourceTexture"));
-			const FStructProperty* BakedAt = FindFProperty<FStructProperty>(Sprites, TEXT("BakedSourceUV"));
-			const FStructProperty* At = FindFProperty<FStructProperty>(Sprites, TEXT("SourceUV"));
-			const FStructProperty* BakedBig = FindFProperty<FStructProperty>(Sprites, TEXT("BakedSourceDimension"));
-			const FStructProperty* Big = FindFProperty<FStructProperty>(Sprites, TEXT("SourceDimension"));
-
-			const UScriptStruct* Flat = TBaseStructure<FVector2D>::Get();
-
-			const bool bKnown = Sheet != nullptr && From != nullptr
-				&& At != nullptr && BakedAt != nullptr && At->Struct == Flat && BakedAt->Struct == Flat
-				&& Big != nullptr && BakedBig != nullptr && Big->Struct == Flat && BakedBig->Struct == Flat;
-
-			if (bKnown) {
-				UObject* Texture = Sheet->GetObjectPropertyValue_InContainer(Cut);
-
-				/* Only where the question is missing. A build that kept it knows better than this
-				 * does, and the answer is only worth working back from where nothing else says. */
-				const bool bAsked = !From->GetPropertyValue_InContainer(Cut).IsNull();
-
-				/* And only what the question is allowed to hold. The two are not declared as the
-				 * same kind of texture, and one it cannot hold would be dropped on the next load
-				 * after quietly replacing what was there. */
-				const bool bFits = Texture != nullptr && From->PropertyClass != nullptr && Texture->IsA(From->PropertyClass);
-
-				if (!bAsked && bFits) {
-					From->SetPropertyValue_InContainer(Cut, FSoftObjectPtr(Texture));
-
-					At->Struct->CopyScriptStruct(At->ContainerPtrToValuePtr<void>(Cut), BakedAt->ContainerPtrToValuePtr<void>(Cut));
-					Big->Struct->CopyScriptStruct(Big->ContainerPtrToValuePtr<void>(Cut), BakedBig->ContainerPtrToValuePtr<void>(Cut));
-				}
-			}
+			/* The path is what the binding resolves through, and an export that named only one of
+				 * the two means the same thing by both */
+			PropertyTrack->SetPropertyNameAndPath(
+				FName(*(Named.IsEmpty() ? Path : Named)),
+				Path.IsEmpty() ? Named : Path);
 		}
 	}
 
@@ -392,7 +543,7 @@ void UObjectSerializer::DeserializeExport(FUObjectExport* Export, TMap<TSharedPt
 		ObjectOuter = Parent;
 	}
 
-	UObject* NewUObject = AlreadyThere(ObjectOuter, FName(*Name));
+	UObject* NewUObject = AlreadyThere(ObjectOuter, FName(*Name), Class);
 
 	if (NewUObject == nullptr) {
 		if (!CanBeMade(Class, Name, Type)) return;
@@ -548,10 +699,118 @@ static TArray<FColor> RepaintOverrideColors(UStaticMesh* StaticMesh, const int32
 	return Repainted;
 }
 
+/* A spline mesh's own override colours, put into a copy of its mesh instead.
+ *
+ * 5.4 draws a spline mesh with override colours white: the spline vertex factory binds its own
+ * uniform buffer, which only carries the default colour stream, where the static mesh path binds
+ * the one built for the component. Painting one by hand comes out white the same way. A spline
+ * mesh does draw its mesh's own colours, so each distinct set of painted colours becomes a copy
+ * of the mesh holding them, kept in the SplineMeshes plugin, and the component is pointed at it
+ * with no override of its own.
+ *
+ * The cooked colours are indexed by the game's vertices, which the mesh importer laid the mesh
+ * description out in, so a vertex's colour goes to every instance of it. A LOD whose vertex count
+ * says otherwise keeps the mesh's own colours. */
+static bool BakeSplineMeshColors(USplineMeshComponent* SplineMesh, const TArray<TSharedPtr<FJsonValue>>& LodValues) {
+	UStaticMesh* Source = SplineMesh->GetStaticMesh();
+
+	if (Source == nullptr) return false;
+
+	TArray<TArray<FColor>> LodColors;
+	LodColors.SetNum(LodValues.Num());
+
+	uint32 Hash = GetTypeHash(Source->GetPathName());
+	bool bAnyColors = false;
+
+	for (int32 Lod = 0; Lod < LodValues.Num(); ++Lod) {
+		const TSharedPtr<FJsonObject> LodObject = LodValues[Lod]->AsObject();
+
+		if (!LodObject.IsValid() || !LodObject->HasField(TEXT("OverrideVertexColors"))) continue;
+
+		const TSharedPtr<FJsonObject> Override = LodObject->GetObjectField(TEXT("OverrideVertexColors"));
+
+		if (!Override->HasField(TEXT("Data"))) continue;
+
+		for (const TSharedPtr<FJsonValue>& Value : Override->GetArrayField(TEXT("Data"))) {
+			const FString Color = Value->AsString();
+
+			if (Color.Len() < 8) return false;
+
+			/* ARGB, as the colour buffer reads the same string */
+			auto Channel = [&Color](const int32 Offset) {
+				return static_cast<uint8>(FParse::HexDigit(Color[Offset]) * 16 + FParse::HexDigit(Color[Offset + 1]));
+			};
+
+			LodColors[Lod].Add(FColor(Channel(2), Channel(4), Channel(6), Channel(0)));
+		}
+
+		if (LodColors[Lod].Num() > 0) {
+			bAnyColors = true;
+			Hash = HashCombine(Hash, FCrc::MemCrc32(LodColors[Lod].GetData(), LodColors[Lod].Num() * sizeof(FColor)));
+		}
+	}
+
+	if (!bAnyColors) return false;
+
+	const FString Name = FString::Printf(TEXT("%s_Painted_%08X"), *Source->GetName(), Hash);
+	/* Kept in the SplineMeshes plugin, a folder per level and below it the mesh's own path less its
+	 * mount point, so none of it is mistaken for the game's own content and each copy says where it came from */
+	FString SourcePath;
+	FPaths::GetPath(Source->GetOutermost()->GetName()).RightChop(1).Split(TEXT("/"), nullptr, &SourcePath);
+
+	const FString PackageName = TEXT("/SplineMeshes/") + FPackageName::GetShortName(SplineMesh->GetOutermost()) + (SourcePath.IsEmpty() ? TEXT("") : TEXT("/") + SourcePath) + TEXT("/") + Name;
+
+	/* Another segment with the same paint on the same mesh made it already, in this run or an earlier one */
+	UStaticMesh* Baked = FindObject<UStaticMesh>(nullptr, *(PackageName + TEXT(".") + Name));
+
+	if (Baked == nullptr && FPackageName::DoesPackageExist(PackageName)) {
+		Baked = LoadObject<UStaticMesh>(nullptr, *(PackageName + TEXT(".") + Name), nullptr, LOAD_NoWarn | LOAD_Quiet);
+	}
+
+	if (Baked == nullptr) {
+		UPackage* Package = CreatePackage(*PackageName);
+
+		Baked = DuplicateObject<UStaticMesh>(Source, Package, *Name);
+		Baked->SetFlags(RF_Public | RF_Standalone);
+
+		for (int32 Lod = 0; Lod < LodColors.Num(); ++Lod) {
+			const TArray<FColor>& Colors = LodColors[Lod];
+
+			if (Colors.Num() == 0 || !Baked->IsMeshDescriptionValid(Lod)) continue;
+
+			FMeshDescription* Description = Baked->GetMeshDescription(Lod);
+
+			if (Description == nullptr || Description->Vertices().Num() != Colors.Num()) {
+				UE_LOG(LogReflectionObjectSerializer, Warning, TEXT("\"%s\" LOD%d describes %d vertices and the game painted %d, so that LOD keeps the mesh's own colours"), *Source->GetName(), Lod, Description != nullptr ? Description->Vertices().Num() : 0, Colors.Num());
+
+				continue;
+			}
+
+			TVertexInstanceAttributesRef<FVector4f> InstanceColors = FStaticMeshAttributes(*Description).GetVertexInstanceColors();
+
+			for (const FVertexInstanceID InstanceID : Description->VertexInstances().GetElementIDs()) {
+				InstanceColors[InstanceID] = FVector4f(FLinearColor(Colors[Description->GetVertexInstanceVertex(InstanceID).GetValue()]));
+			}
+
+			Baked->CommitMeshDescription(Lod);
+		}
+
+		Baked->Build(false);
+		Baked->PostEditChange();
+		Baked->MarkPackageDirty();
+
+		FAssetRegistryModule::AssetCreated(Baked);
+
+		UE_LOG(LogReflectionObjectSerializer, Display, TEXT("\"%s\" got its own copy of \"%s\" as \"%s\", since a spline mesh draws override colours white"), *SplineMesh->GetOuter()->GetName(), *Source->GetName(), *PackageName);
+	}
+
+	SplineMesh->SetStaticMesh(Baked);
+
+	return true;
+}
+
 void UObjectSerializer::DeserializeObjectProperties(const TSharedPtr<FJsonObject>& Properties, UObject* Object) const {
-	if (Object == nullptr || !Properties.IsValid() || DeserializingObjects.Contains(Object)) return;
-	DeserializingObjects.Add(Object);
-	ON_SCOPE_EXIT { DeserializingObjects.Remove(Object); };
+	if (Object == nullptr) return;
 
 	if (Cast<UParticleSystem>(Object)) {
 		Object->PreEditChange(nullptr);
@@ -559,13 +818,25 @@ void UObjectSerializer::DeserializeObjectProperties(const TSharedPtr<FJsonObject
 
 	const UClass* ObjectClass = Object->GetClass();
 
+	/* Watched rather than trusted: reading one property can fetch, compile, and take this object apart underneath the loop */
+	const TWeakObjectPtr<UObject> Alive(Object);
+
 	for (FProperty* Property = ObjectClass->PropertyLink; Property; Property = Property->PropertyLinkNext) {
+		if (!Property->IsValidLowLevel()) continue;
+		
 		FString PropertyName = Property->GetName();
 
 		if (!PropertySerializer->ShouldDeserializeProperty(Property)) continue;
 
+		/* Gone while something further in was being read, so there is nothing left to read into */
+		if (!Alive.IsValid()) {
+			UE_LOG(LogReflection, Warning, TEXT("\"%s\" was taken apart while its properties were being read, and the rest were left"), *ObjectClass->GetName());
+
+			return;
+		}
+
 		void* PropertyValue = Property->ContainerPtrToValuePtr<void>(Object);
-		const bool HasHandledProperty = PassthroughPropertyHandler(Property, PropertyName, PropertyValue, Properties, PropertySerializer, Object);
+		const bool HasHandledProperty = PassthroughPropertyHandler(Property, PropertyName, PropertyValue, Properties, PropertySerializer);
 		
 		/* Handler Specifically for Animation Blueprint Graph Nodes */
 		if (const FStructProperty* StructProperty = CastField<FStructProperty>(Property)) {
@@ -579,10 +850,6 @@ void UObjectSerializer::DeserializeObjectProperties(const TSharedPtr<FJsonObject
 		}
 
 #if ENGINE_UE5
-		if (Object->IsA<UDirectionalLightComponent>() && PropertyName == TEXT("bAtmosphereSunLight")
-			&& !Properties->HasField(PropertyName)) {
-			PropertyName = TEXT("bUsedAsAtmosphereSunLight");
-		}
 		/* ExponentialHeightFog: Migration to new API */
 		if (Object->IsA<UExponentialHeightFogComponent>()) {
 			if (Property->NamePrivate == "FogInscatteringLuminance" && !Properties->HasField(TEXT("FogInscatteringLuminance"))) {
@@ -604,6 +871,134 @@ void UObjectSerializer::DeserializeObjectProperties(const TSharedPtr<FJsonObject
 		}
 	}
 	
+	{
+		/* An effect written before the tags moved off it. */
+		static const UClass* Effects = nullptr;
+
+		if (Effects == nullptr) {
+			Effects = FindObject<UClass>(nullptr, TEXT("/Script/GameplayAbilities.GameplayEffect"));
+		}
+
+		if (Effects != nullptr && Object != nullptr && Object->IsA(Effects) && Object->HasAnyFlags(RF_ClassDefaultObject)) {
+			/* The version is left out of the reflected data, and nought predates every upgrade */
+			const FStructProperty* Stamped = FindFProperty<FStructProperty>(Effects, TEXT("DataVersion"));
+
+			if (Stamped != nullptr && Stamped->Struct != nullptr && Stamped->Struct->GetFName() == TEXT("GameplayEffectVersion")) {
+				/* The upgrade empties a component whenever the old field it is filled from differs from the parent's, and moves nothing across an entry it nulled on an earlier pass.
+				 * A field the reflected data does not carry is left as an earlier import saved it, so it takes the parent's value and the upgrade leaves the component alone */
+				const UObject* Inherited = Object->GetArchetype();
+
+				if (Inherited != nullptr && Inherited != Object && Inherited->IsA(Effects)) {
+					static const TCHAR* Superseded[] = {
+						TEXT("GrantedAbilities"),
+						TEXT("InheritableGameplayEffectTags"),
+						TEXT("InheritableOwnedTagsContainer"),
+						TEXT("InheritableBlockedAbilityTagsContainer"),
+						TEXT("OngoingTagRequirements"),
+						TEXT("ApplicationTagRequirements"),
+						TEXT("RemovalTagRequirements"),
+						TEXT("RemoveGameplayEffectsWithTags"),
+						TEXT("GrantedApplicationImmunityTags"),
+						TEXT("GrantedApplicationImmunityQuery"),
+						TEXT("RemoveGameplayEffectQuery")
+					};
+
+					for (const TCHAR* Field : Superseded) {
+						const FProperty* Old = FindFProperty<FProperty>(Effects, Field);
+
+						if (Old == nullptr || Properties->HasField(Field)) continue;
+
+						Old->CopyCompleteValue_InContainer(Object, Inherited);
+					}
+				}
+
+				*Stamped->ContainerPtrToValuePtr<uint8>(Object) = 0;
+
+				/* A component reaches the effect it belongs to through its outer and nothing else */
+				if (const FArrayProperty* Parts = FindFProperty<FArrayProperty>(Effects, TEXT("GEComponents"))) {
+					if (const FObjectPropertyBase* Each = CastField<FObjectPropertyBase>(Parts->Inner)) {
+						FScriptArrayHelper Held(Parts, Parts->ContainerPtrToValuePtr<void>(Object));
+
+						for (int32 At = 0; At < Held.Num(); ++At) {
+							UObject* Part = Each->GetObjectPropertyValue(Held.GetRawPtr(At));
+
+							if (Part == nullptr || Part->GetTypedOuter(const_cast<UClass*>(Effects)) == Object) continue;
+
+							UE_LOG(LogReflection, Display, TEXT("\"%s\" was kept outside the effect whose list it is in, and was moved under it"), *Part->GetName());
+
+							Part->Rename(nullptr, Object, REN_DontCreateRedirectors | REN_NonTransactional);
+						}
+					}
+				}
+
+				/* Told the default object is settled, which is when the upgrade runs */
+#if ENGINE_UE5
+				/* Only where there is an effect this one was made from. */
+				const UObject* Made = Object->GetArchetype();
+
+				if (Made != nullptr && Made != Object && Made->IsA(Effects)) {
+					/* 5.1 started saying what the call is part of; before it nothing is passed */
+#if UE5_1_BEYOND
+					FPostCDOCompiledContext Brought;
+
+					Object->PostCDOCompiled(Brought);
+#else
+					Object->PostCDOCompiled();
+#endif
+
+					/* Loading stamps the current version once the upgrade has run, and nothing loads an imported effect before it is saved.
+					 * Left at nought, every load upgrades it again; stamped, saving clears the old fields the components were filled from */
+					Stamped->CopyCompleteValue_InContainer(Object, Effects->GetDefaultObject());
+				} else {
+					FImportIssues::Report(
+						EImportIssue::Data,
+						FString::Printf(TEXT("\"%s\" was not brought forward"), *Object->GetName()),
+						TEXT("An effect keeps its tags in the old places and the engine moves them into components of their own, reading the effect this one was made from as it goes. That one is not settled yet, which happens where a reference opened this import partway through another. The tags are left where they were, so the effect grants none of them, and importing it on its own will bring them forward.")
+					);
+				}
+#endif
+			}
+		}
+	}
+
+	{ /* PaperSprite handles */
+		static const UClass* Sprites = FindObject<UClass>(nullptr, TEXT("/Script/Paper2D.PaperSprite"));
+
+		if (Sprites != nullptr && Object != nullptr && Object->IsA(Sprites)) {
+			UObject* Cut = Object;
+
+			const FObjectPropertyBase* Sheet = FindFProperty<FObjectPropertyBase>(Sprites, TEXT("BakedSourceTexture"));
+			const FSoftObjectProperty* From = FindFProperty<FSoftObjectProperty>(Sprites, TEXT("SourceTexture"));
+			const FStructProperty* BakedAt = FindFProperty<FStructProperty>(Sprites, TEXT("BakedSourceUV"));
+			const FStructProperty* At = FindFProperty<FStructProperty>(Sprites, TEXT("SourceUV"));
+			const FStructProperty* BakedBig = FindFProperty<FStructProperty>(Sprites, TEXT("BakedSourceDimension"));
+			const FStructProperty* Big = FindFProperty<FStructProperty>(Sprites, TEXT("SourceDimension"));
+
+			const UScriptStruct* Flat = TBaseStructure<FVector2D>::Get();
+
+			const bool bKnown = Sheet != nullptr && From != nullptr
+				&& At != nullptr && BakedAt != nullptr && At->Struct == Flat && BakedAt->Struct == Flat
+				&& Big != nullptr && BakedBig != nullptr && Big->Struct == Flat && BakedBig->Struct == Flat;
+
+			if (bKnown) {
+				UObject* Texture = Sheet->GetObjectPropertyValue_InContainer(Cut);
+
+				/* Only where the question is missing: a build that kept it knows better */
+				const bool bAsked = !From->GetPropertyValue_InContainer(Cut).IsNull();
+
+				/* And only what the question is allowed to hold */
+				const bool bFits = Texture != nullptr && From->PropertyClass != nullptr && Texture->IsA(From->PropertyClass);
+
+				if (!bAsked && bFits) {
+					From->SetPropertyValue_InContainer(Cut, FSoftObjectPtr(Texture));
+
+					At->Struct->CopyScriptStruct(At->ContainerPtrToValuePtr<void>(Cut), BakedAt->ContainerPtrToValuePtr<void>(Cut));
+					Big->Struct->CopyScriptStruct(Big->ContainerPtrToValuePtr<void>(Cut), BakedBig->ContainerPtrToValuePtr<void>(Cut));
+				}
+			}
+		}
+	}
+
 	if (Cast<UStaticMeshComponent>(Object)
 		|| Cast<UParticleSystem>(Object)
 		|| Cast<UParticleLODLevel>(Object)
@@ -651,6 +1046,12 @@ void UObjectSerializer::DeserializeObjectProperties(const TSharedPtr<FJsonObject
 		if (!StaticMeshComponent) return;
 		
 		TArray<TSharedPtr<FJsonValue>> ObjectLODData = Properties->GetArrayField(TEXT("LODData"));
+
+		/* An override on a spline mesh would draw white, so its colours go into a copy of the mesh */
+		if (USplineMeshComponent* SplineMesh = Cast<USplineMeshComponent>(StaticMeshComponent); SplineMesh != nullptr && BakeSplineMeshColors(SplineMesh, ObjectLODData)) {
+			return;
+		}
+
 		int CurrentLOD = -1;
 
 		int32 ColouredLods = 0;

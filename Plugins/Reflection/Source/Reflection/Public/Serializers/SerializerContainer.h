@@ -3,11 +3,12 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UObject/GCObject.h"
 
 #include "Serializers/PropertySerializer.h"
 #include "Serializers/ObjectSerializer.h"
 
-class REFLECTION_API USerializerContainer {
+class REFLECTION_API USerializerContainer : public FGCObject {
 public:
     /* Virtual Constructor */
     USerializerContainer();
@@ -15,6 +16,10 @@ public:
     virtual ~USerializerContainer() {}
     
     virtual void Initialize(FUObjectExport* Export, FUObjectExportContainer* Container);
+
+    /* FGCObject ~~~~~~~~~~~~~~~> */
+    virtual void AddReferencedObjects(FReferenceCollector& Collector) override;
+    virtual FString GetReferencerName() const override { return TEXT("USerializerContainer"); }
     
     /* AssetExport ~~~~~~~~~~~~~~~> */
 public:
@@ -42,8 +47,13 @@ public:
     virtual UObject* GetAsset();
     virtual void SetAsset(UObject* InAsset);
 
+    /* [linux] Clang doesn't see inline functions as defined properly, can't be inline. */
+    #if !PLATFORM_LINUX
     FORCEINLINE FUObjectExportContainer* GetContainer() const;
-    
+    #else
+    FUObjectExportContainer* GetContainer() const;
+    #endif
+
     /* AssetExport <~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ */
 
     template <class T>
@@ -53,8 +63,14 @@ public:
 
     /* Serializer ~~~~~~~~~~~~~~~> */
 public:
+    /* [linux] Clang doesn't see inline functions as defined properly, can't be inline. */
+    #if !PLATFORM_LINUX
     FORCEINLINE UObjectSerializer* GetObjectSerializer() const;
     FORCEINLINE UPropertySerializer* GetPropertySerializer() const;
+    #else
+    UObjectSerializer* GetObjectSerializer() const;
+    UPropertySerializer* GetPropertySerializer() const;
+    #endif
 
     void DeserializeExports(UObject* Parent, bool CreateObjects = true);
 
@@ -63,5 +79,5 @@ protected:
     void CreateSerializer();
     
 private:
-    UObjectSerializer* ObjectSerializer;
+    UObjectSerializer* ObjectSerializer = nullptr;
 };

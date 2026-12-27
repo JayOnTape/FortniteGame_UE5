@@ -2,6 +2,8 @@
 
 #include "Importers/Constructor/ImportReader.h"
 
+#include "UObject/MetaData.h"
+
 #include "Importers/Constructor/ImportIssues.h"
 #include "Importers/Constructor/Importer.h"
 #include "Importers/Constructor/TemplatedImporter.h"
@@ -277,11 +279,41 @@ IImporter* IImportReader::ReadExportAndImport(FUObjectExportContainer* Container
 	}
 #endif
 
+#if REFLECTION_RIGVM && REFLECTION_CONTROL_RIG
+	/* A rig cooked to a runtime asset is one of a class engines before it never had. What it is
+	 * rebuilt into is the blueprint a rig is authored as, so that class stands in for it. */
+	if (Class == nullptr && Type == TEXT("ControlRigRuntimeAsset")) {
+		Class = UControlRigBlueprint::StaticClass();
+	}
+#endif
+
 	if (Class == nullptr) return nullptr;
+
+	/* The one named after the file is the asset; anything else in it is a part of it */
+	const bool IsMainAsset = Name == FPaths::GetBaseFilename(File);
 
 	/* Check if this export can be imported */
 	const bool InheritsDataAsset = Class->IsChildOf(UDataAsset::StaticClass());
-	if (!CanImport(Type, false, Class)) return nullptr;
+
+	/* A data asset kept inside the file's asset is part of it, not an asset of its own.
+	 *
+	 * A sound cue template keeps its project defaults this way. Offered here it passes as a data
+	 * asset, is built first since the cue names it, and lands in the package as the asset, so the
+	 * package opens to a settings object and the cue itself is nowhere. */
+	if (InheritsDataAsset && !IsMainAsset) {
+		FUObjectExport* Outer = Container->Find(Export->GetOuter());
+
+		if (Outer->IsJsonValid() && Outer->GetName().ToString() == FPaths::GetBaseFilename(File)) {
+			return nullptr;
+		}
+	}
+
+	/* Only the file's own asset falls back to what its class derives from; a part of it that no
+	 * importer names stays with whatever builds the asset it belongs to. */
+	const bool Importable = CanImport(Type, false, Class);
+	const FImporterFactoryDelegate* AncestorFactory = !Importable && IsMainAsset ? FindFactoryForClassAncestor(Class) : nullptr;
+
+	if (!Importable && AncestorFactory == nullptr) return nullptr;
 
 	if (bUseRelativePath) {
 		/* Convert from relative path to full path */
@@ -344,6 +376,11 @@ IImporter* IImportReader::ReadExportAndImport(FUObjectExportContainer* Container
 		Importer = new IDataAssetImporter();
 	}
 
+	/* A game class deriving from an asset type something imports, built by that importer */
+	if (Importer == nullptr && AncestorFactory != nullptr) {
+		Importer = (*AncestorFactory)();
+	}
+
 	/* By default, (with no existing importer) use the templated importer with the asset class. */
 	if (Importer == nullptr) {
 		Importer = new ITemplatedImporter<UObject>();
@@ -378,20 +415,29 @@ IImporter* IImportReader::ReadExportAndImport(FUObjectExportContainer* Container
 		TArray<UObject*> Held;
 		GetObjectsWithOuter(LocalPackage, Held, false);
 
-		if (Export->Object == nullptr && Held.Num() == 0) {
-			LocalPackage->SetDirtyFlag(false);
-			LocalPackage->ClearFlags(RF_Public | RF_Standalone);
+		/* Every package carries one of these built or not, so counting them keeps the empty one */
+		int32 Built = 0;
 
-#if ENGINE_UE5
-			LocalPackage->MarkAsGarbage();
-#else
-			LocalPackage->MarkPendingKill();
+		for (const UObject* One : Held) {
+			if (One == nullptr) continue;
+
+#if !UE5_6_BEYOND
+			if (One->IsA<UMetaData>()) continue;
 #endif
+
+			Built++;
+		}
+
+		/* a package already condemned, and the asset is collected out from under the save. Decided by what
+		 * is left in the package: an importer that gives up has usually moved the asset out on the way,
+		 * leaving an export naming nothing and a package saved with PKG_ContainsNoAsset. */
+		if (Built == 0) {
+			LocalPackage->SetDirtyFlag(false);
 		}
 	}
 
 	if (HideNotifications) {
-		return Successful ? Importer : nullptr;
+		return Importer;
 	}
 
 	FString ClassIconType = Type;
@@ -415,7 +461,7 @@ IImporter* IImportReader::ReadExportAndImport(FUObjectExportContainer* Container
 		);
 	}
 
-	return Successful ? Importer : nullptr;
+	return Importer;
 }
 
 IImporter* IImportReader::ImportReference(const FString& File) {

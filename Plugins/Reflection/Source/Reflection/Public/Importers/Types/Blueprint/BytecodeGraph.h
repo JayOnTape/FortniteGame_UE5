@@ -7,11 +7,13 @@
 #include "Importers/Types/Blueprint/MacroPattern.h"
 
 class UEdGraph;
+class UK2Node_FunctionResult;
 class UEdGraphPin;
 class UK2Node;
 class UK2Node_Variable;
 class UK2Node_CallFunction;
 struct FUObjectExportContainer;
+class UObjectSerializer;
 
 /* Builds a graph back out of the bytecode a function was cooked as.
  *
@@ -40,8 +42,16 @@ public:
 	 * address that is is what the event's own function passes to the ubergraph. */
 	void EnterAt(int32 Address, UK2Node* Node, FName Through = NAME_None);
 
+	/* Says an event's node belongs in the graph where its function enters it, kept to the address the
+	 * function passes before any stub jump, since an event placed ahead pulls its run ahead of code
+	 * the asset wrote first. */
+	void SitsAt(int32 Address, UK2Node* Node);
+
+	/* What reads the templates a call names, which are exports of their own with properties to read */
+	void SetObjectSerializer(UObjectSerializer* InObjectSerializer) { ObjectSerializer = InObjectSerializer; }
+
 	/* Says that what the graph reads under one name is what an event was handed under another */
-	void HandOver(const FString& Frame, const FString& Parameter);
+	void HandOver(const FString& Frame, const FString& Parameter, UK2Node* Node);
 
 	/* Says that what the graph reads under one name is a pin of a node it already has.
 	 *
@@ -99,8 +109,14 @@ private:
 		UEdGraphPin* Pin = nullptr;
 		FString Literal;
 
+		/* The local it is, where that is worked out by a call not laid down yet */
+		FString Wanted;
+
 		bool IsSet() const { return Pin != nullptr || !Literal.IsEmpty(); }
 	};
+
+	/* Hands a value to a pin, or remembers to once whatever works it out has been placed */
+	void Give(const FValue& What, UEdGraphPin* To);
 
 	/* What an expression says, spelled the same way every time, so the same one is recognised */
 	static FString Canonical(const FUObjectJsonValueExport& Expression);
@@ -116,12 +132,19 @@ private:
 	/* The class a reference stands for, where it names a class's default object rather than an asset */
 	const UClass* ClassNamedBy(const FUObjectJsonValueExport& Expression);
 
+	/* The class a variable read was declared to hold, for a local that has no pin yet to say it */
+	const UClass* DeclaredClassOf(const FUObjectJsonValueExport& Expression);
+
 	/* Fetches the asset a class was written in, where a call names one the project hasn't got */
 	void BringInClass(const FUObjectJsonValueExport& Named);
 
 	/* Words filled in, laid back out as the one node that fills them in. Answers what it hands
 	 * back, or nothing where this was somebody calling Format themselves. */
 	UK2Node* FormatText(const FUObjectJsonValueExport& Expression);
+
+	/* A row read out of a table, laid back out as the one node that reads one. Answers the node,
+	 * or nothing where the call does not carry what that node is made from. */
+	UK2Node* GetDataTableRow(const FUObjectJsonValueExport& Expression);
 
 	/* A struct filled a member at a time, laid back out as the one node that makes one */
 	bool FillStruct(const FUObjectJsonValueExport& Statement, const FUObjectJsonValueExport& Variable, const FValue& Expression);
@@ -151,6 +174,9 @@ private:
 	/* Lays down the Return a branch was drawn with, and hands it what that branch decided */
 	bool AnswerHere(const FString& Out, const FValue& Expression);
 
+	/* A Return of its own, with the pins every other Return in the graph answers through */
+	class UK2Node_FunctionResult* NewReturn();
+
 	/* Makes the node every matched macro was written as, before anything is laid out */
 	void MakeMacros();
 
@@ -169,6 +195,12 @@ private:
 	/* The reading itself, of whatever kind of expression it turns out to be */
 	FValue ReadExpression(const FUObjectJsonValueExport& Expression);
 
+	/* Reads a Math Expression back as that node where it can be spelled as one, and nothing where it cannot */
+	FValue ReadMathExpression(const FUObjectJsonValueExport& Expression);
+
+	/* Spells one piece of a Math Expression, gathering what has to come in through a pin */
+	bool SpellMath(const FUObjectJsonValueExport& Expression, FString& Out, TArray<TPair<FString, FUObjectJsonValueExport>>& Inputs);
+
 	/* A call, of any of the four spellings the bytecode has for one */
 	UK2Node* PlaceCall(const FUObjectJsonValueExport& Expression, UEdGraphPin* Target, const UClass* Against = nullptr);
 
@@ -185,6 +217,13 @@ private:
 	/* Points a delegate node at the delegate it is about, and answers what it is asked against */
 	UEdGraphPin* PointAtDelegate(class UK2Node_BaseMCDelegate* Node, const FUObjectJsonValueExport& Named);
 
+	/* Asks the delegate node it pointed against, or, when that is a local only written further down,
+	 * ties its self pin up at the end with the other values written later */
+	void AimDelegate(class UK2Node_BaseMCDelegate* Node, UEdGraphPin* Against);
+
+	/* The local a delegate was reached through when nothing had written it yet */
+	FString DelegateTargetWanted;
+
 	/* The pin a function answers through, by the name of the answer. Nothing where the function
 	 * gives nothing back, or where the name is not one of its answers. */
 	UEdGraphPin* FindAnswer(const FString& Name) const;
@@ -195,6 +234,12 @@ private:
 
 	/* Whether a name is the compiler's rather than the graph's, and so not the graph's to keep */
 	bool IsMade(const FString& Name) const;
+
+	/* Whether a macro's unclaimed scratch is kept as its Local node: only in the event graph, and only if it persists */
+	bool KeepsTemporary(const FString& Name) const;
+
+	/* The Local node standing for a kept scratch, made the first time it is wanted */
+	UEdGraphPin* Temporary(const FString& Name, const FUObjectJsonValueExport& Property);
 
 	/* Declares a local the function keeps, where it does not have one already */
 	bool EnsureLocal(const FString& Name, const FUObjectJsonValueExport& Property);
@@ -246,8 +291,17 @@ private:
 	/* Everything the asset was read as, for reaching what a call names */
 	FUObjectExportContainer* Container = nullptr;
 
+	/* What reads an export's properties into the object made for it, for the templates a call names */
+	UObjectSerializer* ObjectSerializer = nullptr;
+
 	/* The pin every compiler made local stands for, by the name it was given */
 	TMap<FString, UEdGraphPin*> Locals;
+
+	/* The Select each switch the script spells out stands for, by how it is spelled. The compiler
+	 * writes a Select inline into everything that reads it, so one node read in four places is the
+	 * same switch written four times, temporaries and all. The node rather than its pin, since a
+	 * Select lays its pins out again whenever what it is wired to changes */
+	TMap<FString, UEdGraphNode*> Picked;
 
 	/* What the function was handed, which it keeps as its own and reads by name */
 	TSet<FString> Handouts;
@@ -267,6 +321,9 @@ private:
 	 * that would be a pin of a node that no longer exists. */
 	TMap<int32, TArray<TPair<TWeakObjectPtr<UK2Node>, FName>>> Starts;
 
+	/* Event nodes by the address their function enters at, moved into place as the walk reaches it */
+	TMap<int32, TArray<TWeakObjectPtr<UK2Node>>> Sitting;
+
 
 	/* Statements that only say where a run begins, and stand for nothing in a graph */
 	TSet<int32> Ignored;
@@ -283,8 +340,15 @@ private:
 	/* What a write answers into, against the property it would have been written to */
 	TMap<FString, UEdGraphPin*> Decided;
 
-	/* The name the graph reads a value under, against the name whoever entered it calls it */
-	TMap<FString, FString> Handed;
+	/* The Return the statement before this one answered through */
+	int32 AnsweredAt = INDEX_NONE;
+	TWeakObjectPtr<UK2Node_FunctionResult> AnsweredWith;
+
+	/* Pins waiting on a local that a call further down the list hands out */
+	TArray<TPair<UEdGraphPin*, FString>> Later;
+
+	/* The name a value is read under, against the event that hands it over */
+	TMap<FString, TPair<TWeakObjectPtr<UK2Node>, FString>> Handed;
 
 	/* The same, where what it stands for is a pin of a node rather than another name. Held as the
 	 * node and the pin's name, since settling the locals lays the graph out again. */
@@ -335,6 +399,9 @@ private:
 	/* Which statement is being laid down, for telling how near anything else is */
 	int32 Placing = 0;
 
+	/* The Set Members node last laid down for each struct the blueprint keeps, and the statement it was laid down at */
+	TMap<FString, TPair<class UK2Node_SetFieldsInStruct*, int32>> SettingMembers;
+
 	/* Where a macro begins, and what it accounts for */
 	TMap<int32, FMacroMatch> Macros;
 
@@ -362,6 +429,18 @@ private:
 	 * loop's counter is written again every time round, so it is never one of these. */
 	TSet<FString> Constants;
 
+	/* The ones worked out from themselves: a counter, a total, anything that runs */
+	TSet<FString> Running;
+
+	/* The compiler's scratch the run tests to decide where to go, which is anything kept from one time to the next */
+	TSet<FString> TestedScratch;
+
+	/* The compiler's scratch that is never assigned, only handed by reference to whatever fills it: an array a Local node holds */
+	TSet<FString> HeldScratch;
+
+	/* The Local node each kept scratch was made as */
+	TMap<FString, TWeakObjectPtr<class UK2Node_TemporaryVariable>> Temporaries;
+
 	/* What each of those carries, once the statement that writes it has been read */
 	TMap<FString, FString> Carried;
 
@@ -377,6 +456,9 @@ private:
 
 	/* The local each pure cast was put in, by which its node is known when it is built */
 	TSet<FString> PureCasts;
+
+	/* And each cast the run went one way or the other out of, which is an impure one whatever kind of cast it is */
+	TSet<FString> ImpureCasts;
 
 	bool bLookedForPureCasts = false;
 

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Importers/Types/Blueprint/BlueprintImporter.h"
+#include "Engine/Compatibility.h"
 
 class UAnimGraphNode_BlendListByEnum;
 class UAnimGraphNode_Base;
@@ -22,6 +23,15 @@ private:
 
 	/* Says over each graph how it blends in and out, and answers how many were said over */
 	int32 ConstructBlendOptions();
+
+	/* Says which of the parent's nodes play something of this blueprint's own, and answers how many.
+	 *
+	 * A blueprint built on another animation blueprint draws no graph: the parent's graph is the one
+	 * that runs, and all the child says is that this node there plays this asset here. The engine
+	 * keeps that as a list against the parent's node ids, and rebuilds the class from the parent's
+	 * every time it compiles, so anything written straight onto the class lasts until the next
+	 * compile and no longer. */
+	int32 ConstructParentAssetOverrides();
 	
 	void ProcessEvaluateGraphExposedInputs(const TSharedPtr<FJsonObject>& AnimNodeProperties) const;
 
@@ -48,6 +58,8 @@ private:
 
 	/* Puts back the values the class folded out of its nodes and kept once for all of them */
 	void Unfold(const TSharedPtr<FJsonObject>& Nodes, const TArray<FString>& Keys) const;
+
+	void ShowDrivenPins(FUObjectExportContainer* Container) const;
 
 	/* Which of a node's properties reads a given slot, said by the node rather than by the slot */
 	FName MemberAt(const FString& Key, int32 Which, uint32 Entry) const;
@@ -103,10 +115,17 @@ protected:
 	TSharedPtr<FJsonObject> AnimMutables;
 	TMap<FString, TMap<FString, int32>> Slots;
 	TMap<int32, TArray<uint32>> Folded;
+
+	/* Per node, the members the class keeps as values that change rather than values it holds.
+	 * Filled while the nodes are read, which is done as a read of them. */
+	mutable TMap<FString, TArray<FName>> Driven;
 	TMap<FString, FString> Kinds;
 
 	/* Points each borrowed cached pose at the node that saved it, once every graph has been made */
 	void SettleCachedPoses();
+
+	/* Turns each call to an anim getter back into the getter node, once every graph has been made */
+	void SettleAnimGetters();
 
 	/* Tells each pose a layer takes in which of the layer's poses it stands for */
 	void SettleInputPoses(UEdGraph* Layer) const;

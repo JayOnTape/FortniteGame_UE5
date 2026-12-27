@@ -11,6 +11,9 @@
 #include "Utilities/JsonHelpers.h"
 #include "Engine/Package.h"
 #include "Importers/Constructor/ImportIssues.h"
+#include "Modules/Cloud/Cloud.h"
+#include "Modules/Cloud/Remote.h"
+#include "Utilities/AssetPaths.h"
 
 /* The curves a sequence carries, read out of whichever field the export put them in.
  *
@@ -165,19 +168,21 @@ inline bool ReadAnimationCurves(USerializerContainer* Container, UAnimSequenceBa
 		/* Keys of the track */
 		TArray<TSharedPtr<FJsonValue>> Keys = FloatCurveObject->AsObject()->GetObjectField(TEXT("FloatCurve"))->GetArrayField(TEXT("Keys"));
 
+		TArray<FRichCurveKey> RichKeys;
+		RichKeys.Reserve(Keys.Num());
+
 		for (const auto& JsonKey : Keys) {
 			TSharedPtr<FJsonObject> Key = JsonKey->AsObject();
 
 			FRichCurveKey RichKey = ObjectToRichCurveKey(Key);
+
+			RichKeys.Add(RichKey);
 
 			/* Unreal Engine 5 and Unreal Engine 4
 			 * have different ways of adding curves
 			 *
 			 * Unreal Engine 4: Simply adding curves to RawCurveData
 			 * Unreal Engine 5: Using a AnimDataController to handle adding curves */
-#if UE5_2_BEYOND
-			Controller.SetCurveKey(CurveId, RichKey);
-#endif
 #if ENGINE_UE4
 			FRawCurveTracks& Tracks = AnimSequenceBase->RawCurveData;
 #endif
@@ -193,15 +198,20 @@ inline bool ReadAnimationCurves(USerializerContainer* Container, UAnimSequenceBa
 				}
 			}
 #endif
-#if UE5_1_BELOW
-			/* 5.0 and 5.1 reach the controller off the sequence rather than through the one held
-			 * above, which those versions are not given. Without this the curve is added and left
-			 * with no keys at all, so it shows on the sequence and drives nothing. */
-			AnimSequenceBase->GetController().SetCurveKey(
-				FAnimationCurveIdentifier(NewTrackName, ERawCurveTrackTypes::RCT_Float), RichKey, false);
-#endif
 		}
+
+		/* The whole array in one go. SetCurveKey carries nothing but the time and the value, so a
+		 * key at a time leaves every one of them linear with no tangents. */
 #if UE5_2_BEYOND
+		Controller.SetCurveKeys(CurveId, RichKeys);
+#endif
+#if UE5_1_BELOW
+		/* 5.0 and 5.1 reach the controller off the sequence rather than through the one held above,
+		 * which those versions are not given. */
+		AnimSequenceBase->GetController().SetCurveKeys(
+			FAnimationCurveIdentifier(NewTrackName, ERawCurveTrackTypes::RCT_Float), RichKeys, false);
+#endif
+#if UE5_4_BEYOND
 		Controller.CloseBracket();
 #endif
 	}
@@ -266,10 +276,11 @@ inline bool ReadAnimationData(USerializerContainer* Container, const bool UseSel
 
 	if (!AnimSequenceBase) return false;
 
-	/* Empty all Notifies */
+	/* Emptied before anything is read into them, for whatever is being reflected onto. */
+	AnimSequenceBase->Notifies.Empty();
+
 	if (UAnimSequence* CastedAnimSequence = Cast<UAnimSequence>(AnimSequenceBase)) {
 		CastedAnimSequence->AuthoredSyncMarkers.Empty();
-		CastedAnimSequence->Notifies.Empty();
 	}
 
 	Container->DeserializeExports(AnimSequenceBase);
@@ -314,6 +325,86 @@ inline bool ReadAnimationData(USerializerContainer* Container, const bool UseSel
 	 * again here, the same way the engine links them when it loads a montage, so each one resolves
 	 * against the montage it is actually in rather than against nothing. */
 	if (UAnimMontage* Montage = Cast<UAnimMontage>(AnimSequenceBase)) {
+		/* A half built reference reads as zero length, and the engine trims the segment to it, which
+		 * shortens the montage for good and stacks every notify at the new end */
+		for (const FSlotAnimationTrack& Slot : Montage->SlotAnimTracks) {
+			for (const FAnimSegment& Segment : Slot.AnimTrack.AnimSegments) {
+#if UE5_2_BEYOND
+				UAnimSequenceBase* Plays = Segment.GetAnimReference();
+#else
+				UAnimSequenceBase* Plays = Segment.AnimReference;
+#endif
+
+				if (Plays == nullptr || Plays->GetPlayLength() + KINDA_SMALL_NUMBER >= Segment.AnimEndTime) continue;
+
+				const UPackage* Holds = Plays->GetOutermost();
+
+				if (Holds == nullptr) continue;
+
+				const FBlockingRequestScope SettlingScope(FText::Format(
+					NSLOCTEXT("Reflection", "CloudSettling", "Measuring {0}"),
+					FText::FromString(Plays->GetName())
+				));
+
+				const TSharedPtr<FJsonObject> Response = Cloud::Export::GetBlocking(ToCloudPackagePath(Holds->GetName()), false);
+
+				if (!Response.IsValid() || !Response->HasTypedField<EJson::Array>(TEXT("exports"))) continue;
+
+				for (const TSharedPtr<FJsonValue>& Value : Response->GetArrayField(TEXT("exports"))) {
+					const TSharedPtr<FJsonObject>* Export;
+
+					if (!Value->TryGetObject(Export)) continue;
+
+					const TSharedPtr<FJsonObject>* Properties;
+
+					if (!(*Export)->TryGetObjectField(TEXT("Properties"), Properties)) continue;
+
+					double Length = 0.0;
+
+					if (!(*Properties)->TryGetNumberField(TEXT("SequenceLength"), Length) || Length <= 0.0) continue;
+
+					SetAnimSequenceLength(Plays, static_cast<float>(Length));
+
+					break;
+				}
+			}
+		}
+
+		/* And whether there is a montage for them to sit in. */
+		TArray<FString> Short;
+
+		for (const FSlotAnimationTrack& Slot : Montage->SlotAnimTracks) {
+			for (const FAnimSegment& Segment : Slot.AnimTrack.AnimSegments) {
+				/* Named through the segment from 5.2 on, and kept on it outright before that */
+#if UE5_2_BEYOND
+				UAnimSequenceBase* Plays = Segment.GetAnimReference();
+#else
+				UAnimSequenceBase* Plays = Segment.AnimReference;
+#endif
+
+				if (Plays == nullptr) {
+					Short.Add(TEXT("a segment naming nothing"));
+
+					continue;
+				}
+
+				const float Wants = Segment.AnimEndTime;
+				const float Has = Plays->GetPlayLength();
+
+				if (Has + KINDA_SMALL_NUMBER < Wants) {
+					Short.Add(FString::Printf(TEXT("%s (%.3fs of %.3fs)"), *Plays->GetName(), Has, Wants));
+				}
+			}
+		}
+
+		if (Short.Num() > 0) {
+			FImportIssues::Report(
+				EImportIssue::Data,
+				FString::Printf(TEXT("%d of the montage's segment(s) play an animation shorter than the montage asks for"), Short.Num()),
+				FString::Printf(TEXT("The engine trims a segment back to the animation it names, which leaves the montage shorter than the times written in it and stacks the notifies at the end. Import these at their full length first: %s."), *FString::Join(Short, TEXT(", ")))
+			);
+		}
+
 		for (FAnimNotifyEvent& Notify : Montage->Notifies) {
 			Notify.RefreshSegmentOnLoad();
 			Notify.Link(Montage, Notify.GetTime());
@@ -326,6 +417,27 @@ inline bool ReadAnimationData(USerializerContainer* Container, const bool UseSel
 		for (FCompositeSection& Section : Montage->CompositeSections) {
 			Section.RefreshSegmentOnLoad();
 			Section.Link(Montage, Section.GetTime());
+		}
+
+		/* And whatever still has nowhere to be, said outright. */
+		float Lasts = 0.0f;
+
+		for (const FSlotAnimationTrack& Slot : Montage->SlotAnimTracks) {
+			Lasts = FMath::Max(Lasts, Slot.AnimTrack.GetLength());
+		}
+
+		int32 Past = 0;
+
+		for (const FAnimNotifyEvent& Notify : Montage->Notifies) {
+			if (Notify.GetSegmentIndex() == INDEX_NONE || Notify.GetTime() > Lasts) Past++;
+		}
+
+		if (Past > 0) {
+			FImportIssues::Report(
+				EImportIssue::Data,
+				FString::Printf(TEXT("%d of the montage's %d notifies sit past the end of it"), Past, Montage->Notifies.Num()),
+				FString::Printf(TEXT("The montage plays for %.3fs, and these were written for one longer than that, so the editor draws them stacked at the end."), Lasts)
+			);
 		}
 	}
 

@@ -70,8 +70,7 @@ bool IMaterialGraph::HasNullExpressions(const TSharedPtr<FJsonObject>& Propertie
 	if (Properties->TryGetObjectField(TEXT("ExpressionCollection"), ExpressionCollection)) {
 		(*ExpressionCollection)->TryGetArrayField(TEXT("Expressions"), Expressions);
 	} else {
-		if (!Properties->TryGetArrayField(TEXT("Expressions"), Expressions))
-            Properties->TryGetArrayField(TEXT("FunctionExpressions"), Expressions);
+		Properties->TryGetArrayField(TEXT("Expressions"), Expressions);
 	}
 
 	if (Expressions == nullptr) {

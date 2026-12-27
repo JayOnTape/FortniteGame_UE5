@@ -20,6 +20,10 @@
 #include "Modules/Toolbar/Dropdowns/ValidationDropdownBuilder.h"
 #endif
 #include "Modules/Toolbar/Dropdowns/CloudToolsDropdownBuilder.h"
+#include "Modules/Tools/SelectedAssetsBase.h"
+#include "Modules/Tools/ToolRegistry.h"
+
+#include "Algo/Sort.h"
 #include "Settings/Runtime.h"
 #include "Modules/Toolbar/Dropdowns/GeneralDropdownBuilder.h"
 #include "Modules/Toolbar/Dropdowns/DonateDropdownBuilder.h"
@@ -43,22 +47,6 @@
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #endif
 
-static TWeakPtr<SNotificationItem> WaitingForCloud;
-
-/* When the press that is still waiting on an answer went in, or zero when none is. */
-static double ImportActionStartedAt = 0.0;
-
-/* An answer that hasn't arrived by now isn't coming, and a button that never works again is worse than a second window */
-static constexpr double ImportActionTimeoutSeconds = 60.0;
-
-/* Whether the wait loop below has a status request out. The loop asks every fifth of a second,
- * which is faster than a starting Cloud answers, so without this the answers stack up and each one
- * starts the run again. */
-static bool ReadyCheckPending = false;
-
-/* The button is a readout, not a switch: nothing about it turns the Cloud on or off, because
- * whether the app is running is not this editor's decision to make. Pressed while it is down, the
- * useful thing to do is say where to get one. */
 static void CloudButtonPressed() {
 	if (!Cloud::Status::IsOpened()) {
 		LaunchURL(GitHub::README::Cloud);
@@ -204,9 +192,8 @@ void UReflectionToolbar::RegisterAssetContextMenu() {
 			/* And reached without going through either reflect tool, so the project name the
 			 * exports are resolved against is fetched here too. Asked once for the press rather
 			 * than once for each asset, since the answer is the same either way. */
+			/* Cancelled, which is the reader saying they are done waiting */
 			if (!Cloud::EnsureMetadataBlocking()) {
-				SpawnPrompt("Reflection", "Cloud didn't say which project it has loaded, so paths can't be resolved.");
-
 				return;
 			}
 
@@ -237,6 +224,95 @@ void UReflectionToolbar::RegisterAssetContextMenu() {
 			TToolImportFolder().Execute(GetSelectedContentBrowserFolder());
 		}
 	);
+
+	/* And the tools, under the asset they read rather than behind the Cloud dropdown.
+	 *
+	 * Reflect above takes the whole asset and puts it in the project's place. These take one part
+	 * of it and leave the rest alone, which is what somebody who has already worked on the asset
+	 * is after, and right-clicking the asset is where they would look for it. */
+	if (UToolMenu* AssetMenu = ToolMenus->ExtendMenu("ContentBrowser.AssetContextMenu")) {
+		FToolMenuSection& Section = AssetMenu->FindOrAddSection(GReflectionName);
+
+		Section.AddSubMenu(
+			TEXT("ReflectionTools"),
+			FText::FromString("Reflect Part Of"),
+			FText::FromString("Reads one part of the selected asset out of the game's copy, leaving the rest of it as it is."),
+
+			FNewToolMenuDelegate::CreateStatic(&UReflectionToolbar::BuildToolsSubMenu),
+			false,
+			FSlateIcon(FReflectionStyle::Get().GetStyleSetName(), "Toolbar.Icon")
+		);
+	}
+}
+
+void UReflectionToolbar::BuildToolsSubMenu(UToolMenu* Menu) {
+	if (Menu == nullptr) return;
+
+	const FContentBrowserModule& ContentBrowser = FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser");
+
+	TArray<FAssetData> Selected;
+	ContentBrowser.Get().GetSelectedAssets(Selected);
+
+	TSet<FName> Classes;
+
+	for (const FAssetData& AssetData : Selected) {
+		if (AssetData.IsValid()) Classes.Add(GetAssetDataClass(AssetData));
+	}
+
+	TArray<TSelectedAssetsBase*> Tools;
+
+	for (const TPair<FName, FToolInstanceDelegate>& Registration : GetToolRegistry()) {
+		TSelectedAssetsBase* Tool = Registration.Value();
+
+		/* A tool with no name isn't meant to be reachable from a menu */
+		if (Tool == nullptr || Tool->GetDisplayName().IsEmpty()) continue;
+
+		/* One that takes anything is offered for anything, and the rest only where what was
+		 * clicked is what they read */
+		const FName Supported = Tool->GetSupportedClass();
+
+		if (!Supported.IsNone() && !Classes.Contains(Supported)) continue;
+
+		Tools.Add(Tool);
+	}
+
+	/* Registration order is the linker's business, so the menu sorts itself */
+	Algo::Sort(Tools, [](const TSelectedAssetsBase* A, const TSelectedAssetsBase* B) {
+		return A->GetDisplayName().CompareTo(B->GetDisplayName()) < 0;
+	});
+
+	FToolMenuSection& Section = Menu->AddSection(TEXT("ReflectionTools"), FText::FromString("Selected Assets"));
+
+	for (TSelectedAssetsBase* Tool : Tools) {
+		Section.AddMenuEntry(
+			FName(*Tool->GetDisplayName().ToString()),
+			Tool->GetDisplayName(),
+			Tool->GetTooltip(),
+			Tool->GetIcon(),
+
+			FUIAction(
+				FExecuteAction::CreateLambda([Tool] {
+					Tool->Execute();
+				}),
+
+				FCanExecuteAction::CreateLambda([Tool] {
+					return Cloud::Status::IsOpened() && !Tool->IsRunning();
+				})
+			)
+		);
+	}
+
+	/* Said rather than left as an empty menu, which reads as something being broken */
+	if (Tools.Num() == 0) {
+		Section.AddMenuEntry(
+			TEXT("ReflectionToolsNone"),
+			FText::FromString("Nothing for this asset"),
+			FText::FromString("No tool reads a part of this kind of asset."),
+			FSlateIcon(),
+
+			FUIAction(FExecuteAction(), FCanExecuteAction::CreateLambda([] { return false; }))
+		);
+	}
 }
 #endif
 
@@ -484,105 +560,10 @@ bool UReflectionToolbar::IsToolBarVisible() {
 	return Visible;
 }
 
-void UReflectionToolbar::WaitForCloudTimerCallback() {
-	if (WaitingForCloud.IsValid()) {
-		CloudDotCount = (CloudDotCount + 1) % 4;
-
-		/* Appended rather than formatted: no dots leaves an FString that never allocated, and the
-		 * pointer %s gets out of one of those is null, which prints as "(null)" once every four
-		 * ticks */
-		WaitingForCloud.Pin()->SetText(
-			FText::FromString(TEXT("Establishing Cloud") + FString::ChrN(CloudDotCount, TEXT('.')))
-		);
-	}
-	
-	/* The Cloud was running when the wait started, so it going away now means it stopped or
-	 * restarted underneath us. Dropping the wait without saying so looks exactly like the reflect
-	 * button doing nothing at all. */
-	if (!Cloud::Status::IsOpened()) {
-		CancelWaitForCloudTimer();
-
-		AppendNotification(
-			FText::FromString("Cloud Stopped"),
-			FText::FromString("It went away while starting up. Reflect again once it is running."),
-			4.0f,
-			FReflectionStyle::Get().GetBrush("Toolbar.Icon"),
-			SNotificationItem::CS_Fail,
-			false,
-			310.0f
-		);
-
-		return;
-	}
-
-	if (ReadyCheckPending) {
-		return;
-	}
-
-	ReadyCheckPending = true;
-
-	Cloud::Status::IsReady([this](const bool bReady) {
-		ReadyCheckPending = false;
-
-		if (!bReady) {
-			return;
-		}
-
-		CancelWaitForCloudTimer();
-		ImportAction();
-	});
-}
-
-void UReflectionToolbar::CancelWaitForCloudTimer() {
-	RemoveNotification(WaitingForCloud);
-	GEditor->GetTimerManager()->ClearTimer(WaitForCloudTimer);
-}
-
-void UReflectionToolbar::IsFitToFunction(TFunction<void(bool)> OnResponse) {
-	/* A json file is imported from disk whether or not Cloud is up, so nothing has to be running
-	 * for the run to go ahead. Cloud still answers references while it is open. */
-	if (GetSettings()->UseLocalJson) {
-		OnResponse(true);
-
-		return;
-	}
-
-	Cloud::Status::Check([this, OnResponse](const bool bStatusOk) {
-		if (!bStatusOk) {
-			OnResponse(false);
-
-			return;
-		}
-
-		Cloud::Update([OnResponse](const bool bUpdated) {
-			OnResponse(bUpdated);
-		});
-	});
-}
-
 void UReflectionToolbar::ImportAction() {
-	if (WaitingForCloud.IsValid()) return;
-
-	const double Now = FPlatformTime::Seconds();
-
-	/* A press already on its way in */
-	if (ImportActionStartedAt != 0.0 && Now - ImportActionStartedAt < ImportActionTimeoutSeconds) {
-		return;
-	}
-
-	ImportActionStartedAt = Now;
-
-	IsFitToFunction([this](const bool bAllowed) {
-		ImportActionStartedAt = 0.0;
-
-		if (!bAllowed) {
-			HandleCloudWaiting();
-			
-			return;
-		}
-
-		Import();
-	});
+	/* Straight to the window. Whether Cloud is up is the reader's question once they have said
+	 * what to fetch, so it is asked after Reflect rather than before the window opens. */
+	Import();
 }
 
 void UReflectionToolbar::Import() {
@@ -594,8 +575,6 @@ void UReflectionToolbar::Import() {
 	if (!FImportJob::IsRunning()) {
 		FRRedirects::Clear();
 	}
-
-	CancelWaitForCloudTimer();
 
 	/* A path is the direct way in, and having to export a json first to import something Cloud
 	 * could have fetched is a step that does not need to exist. Built the other way, the file on
@@ -617,25 +596,6 @@ void UReflectionToolbar::Import() {
 	FImportJob::Enqueue(OutFileNames);
 }
 
-void UReflectionToolbar::HandleCloudWaiting() {
-	if (!Cloud::Status::ShouldWaitUntilInitialized() || WaitingForCloud.IsValid()) return;
-	
-	WaitingForCloud =
-		AppendNotificationWithHandler(
-			FText::FromString("Establishing Cloud"),
-			FText::FromString(""),
-			999.0f,
-			FReflectionStyle::Get().GetBrush("Toolbar.Icon"),
-			SNotificationItem::CS_Pending,
-			false,
-			0.0f);
-
-	GEditor->GetTimerManager()->SetTimer(
-		WaitForCloudTimer,
-		FTimerDelegate::CreateUObject(this, &UReflectionToolbar::WaitForCloudTimerCallback),
-		0.2f,
-		true);
-}
 
 TSharedRef<SWidget> UReflectionToolbar::CreateMenuDropdown() {
 	FMenuBuilder MenuBuilder(false, nullptr);

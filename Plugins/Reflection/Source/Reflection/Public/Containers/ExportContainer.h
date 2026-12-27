@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Export.h"
+#include "Containers/Export.h"
 #include "Containers/JsonValueExport.h"
 #include "Dom/JsonObject.h"
 #include "UObject/Object.h"
@@ -34,9 +35,38 @@ public:
 		}
 	}
 
+	/* Brings more exports in alongside the ones already here.
+	 *
+	 * Fill replaces the json it was given, and every export remembers where it sat in that
+	 * array, so a second Fill would leave the first lot pointing at the wrong entries. */
+	void Append(const TArray<TSharedPtr<FJsonValue>>& Array) {
+		for (const TSharedPtr<FJsonValue>& Value : Array) {
+			if (!Value.IsValid() || Value->Type != EJson::Object) continue;
+
+			const TSharedPtr<FJsonObject> Object = Value->AsObject();
+
+			if (!Object->HasField(TEXT("Name")) || !Object->HasField(TEXT("Type"))) continue;
+
+			JsonObjects.Add(Value);
+			Exports.Add(new FUObjectExport(Object, nullptr, nullptr, JsonObjects.Num() - 1));
+		}
+	}
+
 	FUObjectExport* Find(const FName Name) {
 		for (FUObjectExport* Export : Exports) {
 			if (Export->IsJsonValid() && Export->GetName() == Name) {
+				return Export;
+			}
+		}
+
+		return FUObjectExport::EmptyExport();
+	}
+
+	/* The first export of a name other than the one given, since an object can share its name with the
+	 * one it lives in and would otherwise answer with itself. */
+	FUObjectExport* FindOther(const FName Name, const FUObjectExport* Excluding) {
+		for (FUObjectExport* Export : Exports) {
+			if (Export != Excluding && Export->IsJsonValid() && Export->GetName() == Name) {
 				return Export;
 			}
 		}
@@ -256,17 +286,39 @@ public:
 
 		const FString ObjectPath = Object->GetStringField(TEXT("ObjectPath"));
 
+		FString PackagePart;
 		FString IndexString;
-		if (!ObjectPath.Split(TEXT("."), nullptr, &IndexString)) {
+		if (!ObjectPath.Split(TEXT("."), &PackagePart, &IndexString)) {
 			return FUObjectExport::EmptyExport();
 		}
 
 		const int32 Index = FCString::Atoi(*IndexString);
 
 		for (FUObjectExport* Export : Exports) {
-			if (Export->Position == Index) {
-				return Export;
+			if (Export->Position != Index) {
+				continue;
 			}
+
+			/* The number only counts through the package the path names. A reference into another
+			 * asset carries that asset's numbers, and taken here it lands on whatever this package
+			 * keeps at the same position: a borrowed widget tree's font pointed its outline material
+			 * at the widget's own UberGraphFrame, and the editor crashed drawing it. */
+			FString ExportPackage;
+			if (Export->IsJsonValid() && !Export->JsonObject->TryGetStringField(TEXT("Package"), ExportPackage)) {
+				/* Only the top of a package says which one it is; everything under it says through its outer */
+				const TSharedPtr<FJsonObject>* OuterObject = nullptr;
+				FString OuterPath;
+
+				if (Export->JsonObject->TryGetObjectField(TEXT("Outer"), OuterObject) && (*OuterObject)->TryGetStringField(TEXT("ObjectPath"), OuterPath)) {
+					OuterPath.Split(TEXT("."), &ExportPackage, nullptr);
+				}
+			}
+
+			if (!ExportPackage.IsEmpty() && ExportPackage != PackagePart) {
+				continue;
+			}
+
+			return Export;
 		}
 
 		return FUObjectExport::EmptyExport();

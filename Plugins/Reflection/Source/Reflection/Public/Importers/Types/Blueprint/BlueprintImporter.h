@@ -21,7 +21,6 @@ public:
 	virtual UObject* CreateAsset(UObject* CreatedAsset = nullptr) override;
 	
 	virtual bool Import() override;
-	static bool NormalizeHDROutputCalls(UBlueprint* Blueprint);
 
 	/* Says that a write into one of the class's own properties is answered by a pin.
 	 *
@@ -39,17 +38,26 @@ protected:
 	/* Handles SimpleConstructionScript, the component layout for Actor blueprints */
 	void ConstructScript() const;
 
-	// Native default subobjects and inherited SCS overrides are separate exports.
-	void BindComponentExports(bool bBindTemplates = true) const;
-	void DeserializeDefaults() const;
-	void ConstructInheritedComponents() const;
+	/* Puts back what the blueprint changed about a component it inherited */
+	int32 ConstructOverriddenComponents();
 
 	/* Handles WidgetTree, the UI layout for Widget blueprints */
 	void ConstructWidgetTree();
 
+	/* Reads a widget tree out of another asset when this widget was cooked without one.
+	 *
+	 * Run before the variables are worked out, not alongside the tree itself. The widgets a
+	 * tree holds are the ones left out of the variable list, and a tree that arrives after
+	 * that list is settled gets a variable and a widget of the same name apiece, which is two
+	 * properties under one name on the compiled class. */
+	void BorrowWidgetTree();
+
+	/* What BorrowWidgetTree brought in, kept for the tree step to use */
+	FUObjectExport* BorrowedWidgetTree = nullptr;
+
 	/* Lays every function the class carries back out as a graph, read from the bytecode it was
 	 * cooked as. Returns how many nodes it placed across all of them. */
-	int32 ConstructGraphs(const TSet<FString>* OnlyFunctions = nullptr);
+	int32 ConstructGraphs();
 
 	/* Says which interfaces the blueprint answers for, and answers how many it took on */
 	int32 ConstructInterfaces();
@@ -62,7 +70,6 @@ protected:
 	 * its events in an event graph, cooked to the same bytecode as anybody else's. */
 	int32 ConstructBody();
 
-
 	/* Rebuilds the timelines the blueprint keeps.
 	 *
 	 * A timeline is three things at once: a template the class carries holding the curves and how
@@ -70,6 +77,23 @@ protected:
 	 * class calls as it plays. The template is the only one of the three the cook keeps, and the
 	 * other two are made from it. */
 	int32 ConstructTimelines();
+
+	/* Puts back the events a widget's animations run, which arrive as plain events and a note */
+	int32 ConstructAnimationEvents();
+
+	/* Puts back the events a blueprint's own widgets and components run, which arrive the same way */
+	int32 ConstructComponentEvents();
+
+	/* Moves the event graph's nodes until each event is entered where the asset entered it. The
+	 * compiler orders runs from where the nodes sit, and nothing but their offsets changes with it,
+	 * so nodes are moved one at a time while that brings them closer. Answers how many land. */
+	int32 MatchEventLayout();
+
+	/* Where the asset enters the event graph for each event, by the function that does it */
+	TMap<FName, int32> AssetEntries;
+
+	/* Where each statement of the asset's event graph begins, in order */
+	TSet<int32> AssetUbergraphStatements;
 
 	/* What each timeline hands out, by the name the script reads it under: the property a track is
 	 * kept in against the node and pin it was drawn as */

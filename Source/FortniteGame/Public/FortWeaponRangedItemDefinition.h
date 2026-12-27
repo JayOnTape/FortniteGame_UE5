@@ -4,7 +4,6 @@
 
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
-#include "FortWeaponAnimSet.h"
 #include "FortWeapon.h"
 #include "FortWeaponRangedItemDefinition.generated.h"
 
@@ -91,6 +90,6 @@ public:
     float FrontendPreviewInitialRotation;
 
     UPROPERTY(BlueprintReadWrite, EditAnywhere)
-    UFortWeaponAnimSet* FortWeaponAnimationSet;
+    UPrimaryDataAsset* FortWeaponAnimationSet;
 
 };

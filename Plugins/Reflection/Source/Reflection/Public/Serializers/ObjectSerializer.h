@@ -33,10 +33,6 @@ public:
     /* Spawns exports as they are referenced */
     bool bUseExperimentalSpawning = false;
 
-private:
-    // Component references can lead back to an object whose defaults are being read.
-    mutable TSet<UObject*> DeserializingObjects;
-
 public:
     UPROPERTY()
     UObject* Parent;

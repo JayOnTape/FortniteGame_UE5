@@ -15,9 +15,9 @@
 #include "MaterialCachedData.h"
 #endif
 #include "Factories/MaterialFactoryNew.h"
-#include "Settings/ReflectionSettings.h"
-#include "Misc/CommandLine.h"
 #include "Materials/MaterialExpressionTextureBase.h"
+#include "Engine/Texture.h"
+#include "Settings/ReflectionSettings.h"
 
 #if ENGINE_UE5
 class UMaterialAccessor final : public UMaterial {
@@ -37,56 +37,6 @@ UObject* IMaterialImporter::CreateAsset(UObject* CreatedAsset) {
 }
 
 bool IMaterialImporter::Import() {
-	/* Define material data from the JSON */
-	FUObjectExportContainer* ExpressionContainer = new FUObjectExportContainer();
-	TSharedPtr<FJsonObject> Props = FindMaterialData(GetAssetType(), ExpressionContainer);
-
-	if (IsRunningCommandlet() && FParse::Param(FCommandLine::Get(), TEXT("ReflectMaterialSettingsOnly"))) {
-		UMaterial* Material = LoadObject<UMaterial>(nullptr, *GetPackage()->GetPathName());
-		if (!Material) return false;
-		UMaterialExpression* SourceOutput = nullptr;
-		int32 SourceOutputIndex = 0;
-		const TSharedPtr<FJsonObject>* Emissive;
-		if (Props->TryGetObjectField(TEXT("EmissiveColor"), Emissive)) {
-			FString Name;
-			if ((*Emissive)->TryGetStringField(TEXT("ExpressionName"), Name) && Name != TEXT("None")) {
-#if UE5_1_BEYOND
-				const auto& Expressions = Material->GetExpressionCollection().Expressions;
-#else
-				const auto& Expressions = Material->Expressions;
-#endif
-				for (UMaterialExpression* Expression : Expressions)
-					if (Expression && Expression->GetName() == Name) SourceOutput = Expression;
-				if (!SourceOutput) return false;
-				SourceOutputIndex = (*Emissive)->GetIntegerField(TEXT("OutputIndex"));
-				if (!SourceOutput->GetOutputs().IsValidIndex(SourceOutputIndex)) return false;
-			}
-		}
-		TSharedPtr<FJsonObject> Settings = MakeShared<FJsonObject>();
-		for (const auto& Entry : Props->Values) {
-			const FProperty* Property = FindFProperty<FProperty>(Material->GetClass(), *Entry.Key);
-			if (Property && (Property->IsA<FNumericProperty>() || Property->IsA<FBoolProperty>()
-				|| Property->IsA<FEnumProperty>() || Property->IsA<FNameProperty>()
-				|| Property->IsA<FStrProperty>() || Property->IsA<FTextProperty>()))
-				Settings->SetField(Entry.Key, Entry.Value);
-		}
-		Material->Modify();
-		GetObjectSerializer()->DeserializeObjectProperties(Settings, Material);
-		if (SourceOutput) Material->GetExpressionInputForProperty(MP_EmissiveColor)->Connect(SourceOutputIndex, SourceOutput);
-		Material->PostEditChange();
-		Material->MarkPackageDirty();
-		AssetExport->Object = Material;
-		UE_LOG(LogReflection, Display, TEXT("Updated authored material settings and output on existing graph: %s; graph reconstruction was not requested"), *Material->GetPathName());
-		return OnAssetCreation(Material);
-	}
-
-	/* Whatever would be built out of a list with holes in it is not this material */
-	if (HasNullExpressions(Props)) {
-		ReportNullExpressions();
-
-		return false;
-	}
-
 	UMaterial* Material = Create<UMaterial>();
 
 	/* Clear any default expressions the engine adds */
@@ -96,7 +46,16 @@ bool IMaterialImporter::Import() {
 	Material->Expressions.Empty();
 #endif
 
-    for (FUObjectExport* Export : ExpressionContainer->Exports) Export->Parent = Material;
+	/* Define material data from the JSON */
+	FUObjectExportContainer* ExpressionContainer = new FUObjectExportContainer();
+	TSharedPtr<FJsonObject> Props = FindMaterialData(GetAssetType(), ExpressionContainer);
+
+	/* Whatever would be built out of a list with holes in it is not this material */
+	if (HasNullExpressions(Props)) {
+		ReportNullExpressions();
+
+		return false;
+	}
 
 	/* Map out each expression for easier access */
 	ConstructExpressions(ExpressionContainer);
@@ -121,6 +80,39 @@ bool IMaterialImporter::Import() {
 
 	/* Iterate through all the expressions, and set properties */
 	PropagateExpressions(ExpressionContainer);
+
+	/* A cooked material keeps what it samples only in its cached expression data: the texture
+	 * expressions themselves come back holding nothing. Where there is one of each, the one
+	 * texture can only be the one expression's */
+	if (AssetExport->GetJsonObject().Has("CachedExpressionData")) {
+		const TSharedPtr<FJsonObject> Cached = AssetExport->GetJsonObject().GetObject("CachedExpressionData").JsonObject;
+		const TArray<TSharedPtr<FJsonValue>>* Referenced = nullptr;
+
+		if (Cached.IsValid() && Cached->TryGetArrayField(TEXT("ReferencedTextures"), Referenced) && Referenced->Num() == 1) {
+			TArray<UMaterialExpressionTextureBase*> Sampling;
+
+#if UE5_1_BEYOND
+			for (UMaterialExpression* Expression : Material->GetExpressions()) {
+#else
+			for (UMaterialExpression* Expression : Material->Expressions) {
+#endif
+				if (UMaterialExpressionTextureBase* TextureExpression = Cast<UMaterialExpressionTextureBase>(Expression)) {
+					Sampling.Add(TextureExpression);
+				}
+			}
+
+			if (Sampling.Num() == 1 && Sampling[0]->Texture == nullptr) {
+				const TSharedPtr<FJsonObject> Reference = (*Referenced)[0]->AsObject();
+				TObjectPtr<UTexture> Texture = nullptr;
+
+				LoadExport<UTexture>(&Reference, Texture);
+
+				if (Texture != nullptr) {
+					Sampling[0]->Texture = Texture;
+				}
+			}
+		}
+	}
 
 #if UE5_1_BEYOND
 	UMaterialEditorOnlyData* EditorOnlyData = Material->GetEditorOnlyData();
@@ -244,16 +236,6 @@ bool IMaterialImporter::Import() {
 	FMaterialUpdateContext MaterialUpdateContext;
 	MaterialUpdateContext.AddMaterial(Material);
 	
-#if UE5_1_BEYOND
-	const auto& TextureExpressions = Material->GetExpressionCollection().Expressions;
-#else
-	const auto& TextureExpressions = Material->Expressions;
-#endif
-	for (UMaterialExpression* Expression : TextureExpressions) {
-		UMaterialExpressionTextureBase* TextureExpression = Cast<UMaterialExpressionTextureBase>(Expression);
-		if (TextureExpression && TextureExpression->Texture) TextureExpression->AutoSetSampleType();
-	}
-
 	Material->ForceRecompileForRendering();
 
 	Material->PostEditChange();

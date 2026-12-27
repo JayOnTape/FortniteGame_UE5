@@ -2,6 +2,7 @@
 
 #include "ReflectImportCommandlet.h"
 
+#include "Engine/World.h"
 #include "FileHelpers.h"
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonSerializer.h"
@@ -12,14 +13,69 @@
 
 #include "Importers/Constructor/ImportReader.h"
 #include "Importers/Constructor/Importer.h"
+#include "Importers/Types/Texture/TextureImporter.h"
+#include "Importers/Types/Texture/TextureTypes.h"
+#include "Importers/Types/World/LevelRead.h"
 #include "Modules/Cloud/Cloud.h"
-#include "Settings/Runtime.h"
 /* 5.0 gathered what a save is told into a header of its own */
 #if ENGINE_UE5
 #include "UObject/SavePackage.h"
 #endif
 
 DECLARE_LOG_CATEGORY_CLASS(LogReflectImport, All, All);
+
+/* Everything the run left dirty, written out */
+static int32 SaveDirtyPackages() {
+	TArray<UPackage*> Dirty;
+	FEditorFileUtils::GetDirtyContentPackages(Dirty);
+	FEditorFileUtils::GetDirtyWorldPackages(Dirty);
+
+	int32 Saved = 0;
+
+	for (UPackage* One : Dirty) {
+		/* A package holding a world is a map, and the engine only opens a map from a .umap */
+		const FString& Extension = UWorld::FindWorldInPackage(One) != nullptr ? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension();
+		const FString FileName = FPackageName::LongPackageNameToFilename(One->GetName(), Extension);
+
+#if ENGINE_UE5
+		/* A package saved empty once keeps PKG_ContainsNoAsset through every later save, which only ever
+		 * adds it; the save sets it again if this one really holds no asset. */
+		One->ClearPackageFlags(PKG_ContainsNoAsset);
+
+		FSavePackageArgs SaveArgs;
+		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+
+		if (UPackage::SavePackage(One, nullptr, *FileName, SaveArgs)) {
+#else
+		if (UPackage::SavePackage(One, nullptr, RF_Public | RF_Standalone, *FileName)) {
+#endif
+			Saved++;
+		} else {
+			UE_LOG(LogReflectImport, Warning, TEXT("could not save %s"), *FileName);
+		}
+	}
+
+	UE_LOG(LogReflectImport, Display, TEXT("%d package(s) saved"), Saved);
+
+	return Saved;
+}
+
+/* The object path a cloud path names: <Project>/Content/A/B.uasset is /Game/A/B.B, and
+ * .../<Plugin>/Content/A/B.uasset is /<Plugin>/A/B.B */
+static FString ObjectPathFor(const FString& CloudPath) {
+	FString Root;
+	FString Rest;
+
+	if (!CloudPath.Split(TEXT("/Content/"), &Root, &Rest)) {
+		return FString();
+	}
+
+	Rest.RemoveFromEnd(TEXT(".uasset"));
+
+	const FString Mount = Root.Contains(TEXT("/")) ? FPaths::GetCleanFilename(Root) : TEXT("Game");
+
+	return TEXT("/") + Mount + TEXT("/") + Rest + TEXT(".") + FPaths::GetBaseFilename(Rest);
+}
 
 int32 UReflectImportCommandlet::Main(const FString& Params) {
 	FString Path;
@@ -30,24 +86,20 @@ int32 UReflectImportCommandlet::Main(const FString& Params) {
 		return 1;
 	}
 
+	/* A profile Mirror has mounted but is not showing, named by its file id. Every request this run makes is
+	 * pinned to it, the way picking it in the profiles panel pins the editor's */
+	if (FString Pinned; FParse::Value(*Params, TEXT("build="), Pinned) && !Pinned.IsEmpty()) {
+		Cloud::Build = Pinned;
+
+		UE_LOG(LogReflectImport, Display, TEXT("reading from profile %s"), *Pinned);
+	}
+
 	/* Who the exports belong to, which every path read out of them is said in terms of.
 	 *
 	 * The editor asks for this when it connects, so anything importing there already knows it. A
 	 * commandlet connects to nothing and asks for one asset, and without the name none of the
 	 * paths inside can be turned into the ones the editor uses. */
-	FString SourceProject;
-	FString FromFile;
-	const bool bLocalSource = FParse::Value(*Params, TEXT("from="), FromFile) && !FromFile.IsEmpty();
-	const bool bExplicitProject = FParse::Value(*Params, TEXT("sourceproject="), SourceProject) && !SourceProject.IsEmpty();
-	if (bLocalSource && bExplicitProject) {
-		GReflectionRuntime.Profile.ProjectName = SourceProject;
-		FString Version, Major, Minor;
-		if (FParse::Value(*Params, TEXT("sourceversion="), Version) && Version.Split(TEXT("."), &Major, &Minor)
-			&& Major.IsNumeric() && Minor.IsNumeric()) {
-			GReflectionRuntime.MajorVersion = FCString::Atoi(*Major);
-			GReflectionRuntime.MinorVersion = FCString::Atoi(*Minor);
-		}
-	} else if (!Cloud::EnsureMetadataBlocking()) {
+	if (!Cloud::EnsureMetadataBlocking()) {
 		UE_LOG(LogReflectImport, Error, TEXT("the cloud would not say what project it is serving"));
 
 		return 1;
@@ -102,6 +154,55 @@ int32 UReflectImportCommandlet::Main(const FString& Params) {
 		if (FJsonSerializer::Serialize(Response.ToSharedRef(), Writer) && FFileHelper::SaveStringToFile(Written, *Dump)) {
 			UE_LOG(LogReflectImport, Display, TEXT("what the cloud gave back was kept at \"%s\""), *Dump);
 		}
+	}
+
+	/* A level writes no package, so there is nothing below for it to say anything about */
+	if (FLevelRead::Handles(Exports)) {
+		FRLevelReadResult Result;
+
+		if (!FLevelRead::FromCloud(Exports, Path, &Result)) {
+			UE_LOG(LogReflectImport, Error, TEXT("nothing was read from \"%s\""), *Path);
+
+			return 1;
+		}
+
+		UE_LOG(LogReflectImport, Display, TEXT("%d placed, %d missing (%d blueprint, %d class, %d refused), %d left out"),
+			Result.Placed, Result.Missing(), Result.MissingBlueprints, Result.UnusableClasses, Result.Failed, Result.LeftOut);
+
+		/* Said out loud: headless there is no window for the report to come up in */
+		for (const TSharedPtr<FImportIssueAsset>& Asset : FImportIssues::GetAssets()) {
+			UE_LOG(LogReflectImport, Display, TEXT("  %s"), *Asset->Name);
+
+			for (const TSharedPtr<FImportIssue>& Issue : Asset->Issues) {
+				UE_LOG(LogReflectImport, Display, TEXT("    [%s] %s%s%s"),
+					*GetImportIssueText(Issue->Kind).ToString(),
+					*Issue->Summary,
+					Issue->Count > 1 ? *FString::Printf(TEXT(" (x%d)"), Issue->Count) : TEXT(""),
+					Issue->Detail.IsEmpty() ? TEXT("") : *(TEXT(": ") + Issue->Detail));
+			}
+		}
+
+		/* The level and every blueprint fetched to place its actors are left dirty when Save Assets is off,
+		 * and a commandlet has no editor to save them later */
+		SaveDirtyPackages();
+
+		return 0;
+	}
+
+	/* No package import builds a texture: one is only ever made as the reference of something else.
+	 * Asked for on its own, it is fetched the way that reference would fetch it */
+	if (const TSharedPtr<FJsonObject> First = Exports.Num() > 0 ? Exports[0]->AsObject() : nullptr; First.IsValid() && FTextureTypes::IsSupported(First->GetStringField(TEXT("Type")))) {
+		UTexture* Texture = nullptr;
+
+		if (!FTextureImport::FromCloud(ObjectPathFor(Path), Path, Texture) || Texture == nullptr) {
+			UE_LOG(LogReflectImport, Error, TEXT("nothing was made from \"%s\""), *Path);
+
+			return 1;
+		}
+
+		SaveDirtyPackages();
+
+		return 0;
 	}
 
 	IImporter* Importer = nullptr;
@@ -192,30 +293,12 @@ int32 UReflectImportCommandlet::Main(const FString& Params) {
 			Loose, LoosePins, LooseLinks);
 	}
 
-	TArray<UPackage*> Dirty;
-	FEditorFileUtils::GetDirtyContentPackages(Dirty);
-	FEditorFileUtils::GetDirtyWorldPackages(Dirty);
-
-	int32 Saved = 0;
-
-	for (UPackage* One : Dirty) {
-		const FString FileName = FPackageName::LongPackageNameToFilename(One->GetName(), FPackageName::GetAssetPackageExtension());
-
-#if ENGINE_UE5
-		FSavePackageArgs SaveArgs;
-		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-
-		if (UPackage::SavePackage(One, nullptr, *FileName, SaveArgs)) {
-#else
-		if (UPackage::SavePackage(One, nullptr, RF_Public | RF_Standalone, *FileName)) {
-#endif
-			Saved++;
-		} else {
-			UE_LOG(LogReflectImport, Warning, TEXT("could not save %s"), *FileName);
-		}
+	/* What was asked for is written whether or not its importer remembered to dirty it; the rig importer does not */
+	if (Package != nullptr) {
+		Package->MarkPackageDirty();
 	}
 
-	UE_LOG(LogReflectImport, Display, TEXT("%d package(s) saved"), Saved);
+	SaveDirtyPackages();
 
 	return 0;
 }

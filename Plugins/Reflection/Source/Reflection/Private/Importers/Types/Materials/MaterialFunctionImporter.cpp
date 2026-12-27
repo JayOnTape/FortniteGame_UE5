@@ -22,15 +22,6 @@ UObject* IMaterialFunctionImporter::CreateAsset(UObject* CreatedAsset) {
 }
 
 bool IMaterialFunctionImporter::Import() {
-	/* Define editor only data from the JSON */
-	FUObjectExportContainer* ExpressionContainer = new FUObjectExportContainer();
-	const TSharedPtr<FJsonObject> Props = FindMaterialData(GetAssetType(), ExpressionContainer);
-
-    if (HasNullExpressions(Props)) {
-        ReportNullExpressions();
-        return false;
-    }
-
 	UMaterialFunction* MaterialFunction = Create<UMaterialFunction>();
 
 	/* Empty all expressions, we create them */
@@ -43,7 +34,9 @@ bool IMaterialFunctionImporter::Import() {
 	/* Handle edit changes, and add it to the content browser */
 	if (!OnAssetCreation(MaterialFunction)) return false;
 
-    for (FUObjectExport* Export : ExpressionContainer->Exports) Export->Parent = MaterialFunction;
+	/* Define editor only data from the JSON */
+	FUObjectExportContainer* ExpressionContainer = new FUObjectExportContainer();
+	const TSharedPtr<FJsonObject> Props = FindMaterialData(GetAssetType(), ExpressionContainer);
 
 	/* Map out each expression for easier access */
 	ConstructExpressions(ExpressionContainer);

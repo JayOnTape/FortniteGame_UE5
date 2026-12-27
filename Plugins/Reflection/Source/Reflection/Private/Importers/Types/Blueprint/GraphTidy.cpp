@@ -1,6 +1,7 @@
 /* Copyright Reflection Contributors 2024-2026 */
 
 #include "Importers/Types/Blueprint/GraphTidy.h"
+#include "Engine/Compatibility.h"
 
 #include "EdGraph/EdGraph.h"
 #include "EdGraphSchema_K2.h"
@@ -66,7 +67,7 @@ void GiveReadersTheirOwn(UEdGraph* Graph, UK2Node_VariableGet* Converted, const 
 	for (UEdGraphPin* Reader : Readers) {
 		if (Reader == nullptr) continue;
 
-		UK2Node_VariableGet* Own = NewObject<UK2Node_VariableGet>(Graph);
+		UK2Node_VariableGet* Own = NewObject<UK2Node_VariableGet>(Graph, UK2Node_VariableGet::StaticClass(), NAME_None, RF_Transactional);
 
 		Graph->AddNode(Own, false, false);
 

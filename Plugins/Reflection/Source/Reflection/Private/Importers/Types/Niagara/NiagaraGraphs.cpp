@@ -70,7 +70,12 @@ namespace {
 #if ENGINE_UE4
 		if (Call->FunctionScript == nullptr) return nullptr;
 
+		/* 4.27 keeps a script per version and names the newest one apart from the rest */
+#if UE4_27
+		const UNiagaraScriptSource* Source = Cast<UNiagaraScriptSource>(Call->FunctionScript->GetLatestSource());
+#else
 		const UNiagaraScriptSource* Source = Cast<UNiagaraScriptSource>(Call->FunctionScript->GetSource());
+#endif
 
 		return Source != nullptr ? Source->NodeGraph : nullptr;
 #else
@@ -239,11 +244,11 @@ void FNiagaraGraphs::Rebuild(FUObjectExportContainer* Container, UPackage* Packa
 
 		for (TFieldIterator<FMapProperty> Named(Node->GetClass()); Named; ++Named) {
 			const FStructProperty* Says = CastField<FStructProperty>(Named->KeyProp);
-			const FStructProperty* Stands = CastField<FStructProperty>(Named->ValueProp);
+			const FStructProperty* StandsVar = CastField<FStructProperty>(Named->ValueProp);
 
-			if (Says == nullptr || Stands == nullptr
+			if (Says == nullptr || StandsVar == nullptr
 				|| Says->Struct != TBaseStructure<FGuid>::Get()
-				|| Stands->Struct != TBaseStructure<FGuid>::Get()) {
+				|| StandsVar->Struct != TBaseStructure<FGuid>::Get()) {
 				continue;
 			}
 

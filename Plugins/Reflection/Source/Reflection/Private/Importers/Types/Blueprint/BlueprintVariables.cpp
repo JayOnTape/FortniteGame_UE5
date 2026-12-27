@@ -12,6 +12,7 @@
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
 #include "Kismet2/BlueprintEditorUtils.h"
+#include "UObject/CoreRedirects.h"
 
 namespace {
 	/* The referenced object of a property field, ex: the Struct of a StructProperty.
@@ -65,7 +66,29 @@ namespace {
 		}
 
 #if UE5_1_BEYOND
-		return FindFirstObject<T>(*Name.ToString());
+		if (T* Found = FindFirstObject<T>(*Name.ToString())) {
+			return Found;
+		}
+
+		/* Renamed since the build the export was made from.
+		 *
+		 * The engine keeps the old name only as a redirect in its config, MatineeCameraShake becoming
+		 * LegacyCameraShake, so asked for by the name the export carries the type is not there at
+		 * all and the variable is dropped. A package already saved with the old name loads through
+		 * the same redirect, so following it here gives the type the engine would have used. */
+		const ECoreRedirectFlags Kind = std::is_same_v<T, UEnum> ? ECoreRedirectFlags::Type_Enum
+			: (std::is_same_v<T, UScriptStruct> ? ECoreRedirectFlags::Type_Struct : ECoreRedirectFlags::Type_Class);
+		const FCoreRedirectObjectName Redirected = FCoreRedirects::GetRedirectedName(Kind, FCoreRedirectObjectName(Name, NAME_None, NAME_None));
+
+		if (Redirected.ObjectName == Name && Redirected.PackageName.IsNone()) {
+			return nullptr;
+		}
+
+		if (!Redirected.PackageName.IsNone()) {
+			return FindObject<T>(nullptr, *Redirected.ToString());
+		}
+
+		return FindFirstObject<T>(*Redirected.ObjectName.ToString());
 #else
 		return FindObject<T>(ANY_PACKAGE, *Name.ToString());
 #endif
@@ -90,10 +113,13 @@ namespace {
 		}
 
 		if (Type == TEXT("FloatProperty") || Type == TEXT("DoubleProperty")) {
-	/* 5.0 split the old float pin into a real pin carrying its width as a sub category */
+	/* 5.0 split the old float pin into a real pin carrying its width as a sub category, and a blueprint's own floats
+	 * became doubles in the same change: loading one saved before it upgrades every float it declares, which is why a
+	 * game cooked on 5.x carries them as DoubleProperty. Declared as single precision instead, every read of one
+	 * into the double math the engine now has goes through a cast the game's own script never had. */
 #if ENGINE_UE5
 			OutCategory = UEdGraphSchema_K2::PC_Real;
-			OutSubCategory = Type == TEXT("DoubleProperty") ? UEdGraphSchema_K2::PC_Double : UEdGraphSchema_K2::PC_Float;
+			OutSubCategory = UEdGraphSchema_K2::PC_Double;
 #else
 			OutCategory = UEdGraphSchema_K2::PC_Float;
 #endif
@@ -271,13 +297,22 @@ bool FBlueprintVariables::IsUserVariable(const TSharedPtr<FJsonObject>& Property
 	return Flags.Contains(TEXT("Edit")) || Flags.Contains(TEXT("BlueprintVisible"));
 }
 
-bool FBlueprintVariables::GetPinType(const TSharedPtr<FJsonObject>& Property, FEdGraphPinType& OutPinType) {
+bool FBlueprintVariables::GetPinType(const TSharedPtr<FJsonObject>& Property, FEdGraphPinType& OutPinType, FUObjectExportContainer* Container) {
 	if (!Property.IsValid()) {
 		return false;
 	}
 
 	FString Type;
 	if (!Property->TryGetStringField(TEXT("Type"), Type)) {
+		/* Named from elsewhere in the asset rather than written out where it is used */
+		if (Container != nullptr) {
+			const FUObjectExport* Held = Container->GetExportByObjectPath(Property);
+
+			if (Held != nullptr && Held->IsJsonValid() && Held->JsonObject != Property) {
+				return GetPinType(Held->JsonObject, OutPinType, Container);
+			}
+		}
+
 		return false;
 	}
 
@@ -286,7 +321,7 @@ bool FBlueprintVariables::GetPinType(const TSharedPtr<FJsonObject>& Property, FE
 	const TSharedPtr<FJsonObject>* Element = nullptr;
 
 	if (Type == TEXT("ArrayProperty") && Property->TryGetObjectField(TEXT("Inner"), Element)) {
-		if (!GetPinType(*Element, OutPinType)) return false;
+		if (!GetPinType(*Element, OutPinType, Container)) return false;
 
 		OutPinType.ContainerType = EPinContainerType::Array;
 
@@ -294,7 +329,7 @@ bool FBlueprintVariables::GetPinType(const TSharedPtr<FJsonObject>& Property, FE
 	}
 
 	if (Type == TEXT("SetProperty") && Property->TryGetObjectField(TEXT("ElementProp"), Element)) {
-		if (!GetPinType(*Element, OutPinType)) return false;
+		if (!GetPinType(*Element, OutPinType, Container)) return false;
 
 		OutPinType.ContainerType = EPinContainerType::Set;
 
@@ -309,8 +344,8 @@ bool FBlueprintVariables::GetPinType(const TSharedPtr<FJsonObject>& Property, FE
 
 		FEdGraphPinType ValuePinType;
 
-		if (!GetPinType(*Element, OutPinType)) return false;
-		if (!GetPinType(*ValueProperty, ValuePinType)) return false;
+		if (!GetPinType(*Element, OutPinType, Container)) return false;
+		if (!GetPinType(*ValueProperty, ValuePinType, Container)) return false;
 
 		OutPinType.ContainerType = EPinContainerType::Map;
 		OutPinType.PinValueType = FEdGraphTerminalType::FromPinType(ValuePinType);
@@ -375,7 +410,7 @@ bool FBlueprintVariables::GetPinType(const TSharedPtr<FJsonObject>& Property, FE
 	return false;
 }
 
-int32 FBlueprintVariables::Construct(UBlueprint* Blueprint, const TArray<TSharedPtr<FJsonValue>>& ChildProperties) {
+int32 FBlueprintVariables::Construct(UBlueprint* Blueprint, const TArray<TSharedPtr<FJsonValue>>& ChildProperties, FUObjectExportContainer* Container) {
 	if (Blueprint == nullptr) {
 		return 0;
 	}
@@ -407,7 +442,7 @@ int32 FBlueprintVariables::Construct(UBlueprint* Blueprint, const TArray<TShared
 		}
 
 		FEdGraphPinType PinType;
-		if (!GetPinType(Property, PinType)) {
+		if (!GetPinType(Property, PinType, Container)) {
 			FString Type;
 			Property->TryGetStringField(TEXT("Type"), Type);
 
@@ -430,6 +465,13 @@ int32 FBlueprintVariables::Construct(UBlueprint* Blueprint, const TArray<TShared
 					if (Description.VarName != VariableName) continue;
 
 					Description.PropertyFlags |= Flags;
+
+					/* The flag alone says a function is called when the value arrives, and the
+					 * function it names is what gets called: left at None, a client takes the value
+					 * and runs nothing */
+					if (FString Notify; (Flags & CPF_RepNotify) != 0 && Property->TryGetStringField(TEXT("RepNotifyFunc"), Notify) && !Notify.IsEmpty() && Notify != TEXT("None")) {
+						Description.RepNotifyFunc = FName(*Notify);
+					}
 
 					/* Editable on a placed actor is the absence of the flag that forbids it, so
 					 * saying one means taking the other away */

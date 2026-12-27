@@ -3,10 +3,13 @@
 #pragma once
 
 #include "Settings/ReflectionSettings.h"
+#include "Settings/Redirector.h"
 #include "Settings/Runtime.h"
 #include "Engine/EngineUtilities.h"
 #include "Containers/ExportContainer.h"
+#include "Importers/Constructor/Importer.h"
 #include "Modules/Toolbar/Tools/ImportFromPath.h"
+#include "UObject/CoreRedirects.h"
 
 /* 4.25 and below build this module without the engine's shared PCH (see Reflection.Build.cs),
  * which is where the blueprint function library type used to come in from */
@@ -36,6 +39,27 @@ inline void ReadPropertyReference(const FUObjectJsonValueExport& Property, FStri
 	if (Member.IsEmpty()) {
 		if (const TArray<TSharedPtr<FJsonValue>>* Path = nullptr; Property.JsonObject->TryGetArrayField(TEXT("Path"), Path) && Path->Num() > 0) {
 			Member = (*Path)[Path->Num() - 1]->AsString();
+		}
+	}
+
+	/* Or as the property written out in full beside what holds it: the member is the inner one's
+	 * name, and the struct is its owner. A member of a struct a blueprint declared is said this way,
+	 * and read any other way it names nothing. */
+	if (const TSharedPtr<FJsonObject>* Inner = nullptr; Property.JsonObject->TryGetObjectField(TEXT("Property"), Inner)) {
+		if (Member.IsEmpty()) {
+			(*Inner)->TryGetStringField(TEXT("Name"), Member);
+		}
+
+		const TSharedPtr<FJsonObject>* Holder = nullptr;
+		FString Spelled;
+
+		if (Owner.IsEmpty() && Property.JsonObject->TryGetObjectField(TEXT("Owner"), Holder) && (*Holder)->TryGetStringField(TEXT("ObjectName"), Spelled)) {
+			/* UserDefinedStruct'SomeStruct' -> SomeStruct */
+			if (FString Held; Spelled.Split(TEXT("'"), nullptr, &Held)) {
+				Held.RemoveFromEnd(TEXT("'"));
+
+				Owner = Held;
+			}
 		}
 	}
 
@@ -87,6 +111,15 @@ inline void ReadStructMemberContext(const FUObjectJsonValueExport& Variable, FSt
 		Spelled.Split(TEXT(":"), nullptr, &Spelled);
 
 		Member = Spelled.Replace(TEXT("'"), TEXT(""));
+
+		return;
+	}
+
+	/* Or spelled out in full, which is how a member of a struct the blueprint itself made is said:
+	 * an animation blueprint's own slots for the values it folds away are one of those, and a write
+	 * into one of them names nothing else */
+	if (const TSharedPtr<FJsonObject>* Held = nullptr; Named->TryGetObjectField(TEXT("Property"), Held)) {
+		(*Held)->TryGetStringField(TEXT("Name"), Member);
 	}
 }
 
@@ -96,6 +129,16 @@ inline TSubclassOf<UObject> LoadClassFromPath(const FString& ObjectName, const F
 	if (UObject* LoadedObject = LoadObjectByPath<UObject>(FullPath)) {
 		if (UClass* LoadedClass = Cast<UClass>(LoadedObject)) {
 			return LoadedClass;
+		}
+	}
+
+	/* A class this engine has renamed, which the class redirects say and an object load never looks at */
+	const FCoreRedirectObjectName Named(*FullPath);
+	const FCoreRedirectObjectName Now = FCoreRedirects::GetRedirectedName(ECoreRedirectFlags::Type_Class, Named);
+
+	if (Now != Named) {
+		if (UClass* Renamed = LoadObjectByPath<UClass>(Now.ToString())) {
+			return Renamed;
 		}
 	}
 
@@ -120,14 +163,38 @@ inline TSubclassOf<UObject> LoadBlueprintClass(FString& ObjectPath) {
 		if (LoadedBlueprint && LoadedBlueprint->GeneratedClass) {
 			return LoadedBlueprint->GeneratedClass;
 		}
+
+		/* The class it generated, where the blueprint cannot say: answering nothing reads as an asset the project has not got */
+		if (FString Leaf = FullPath; Leaf.Split(TEXT("/"), nullptr, &Leaf, ESearchCase::CaseSensitive, ESearchDir::FromEnd)) {
+			if (UClass* Generated = LoadObjectByPath<UClass>(FullPath + TEXT(".") + Leaf + TEXT("_C"))) {
+				return Generated;
+			}
+		}
 	}
 
 	return nullptr;
 }
 
 inline UClass* LoadClass(const TSharedPtr<FJsonObject>& SuperStruct) {
-	const FString ObjectName = SuperStruct->GetStringField(TEXT("ObjectName")).Replace(TEXT("Class'"), TEXT("")).Replace(TEXT("'"), TEXT(""));
+	FString ObjectName = SuperStruct->GetStringField(TEXT("ObjectName")).Replace(TEXT("Class'"), TEXT("")).Replace(TEXT("'"), TEXT(""));
 	FString ObjectPath = SuperStruct->GetStringField(TEXT("ObjectPath"));
+
+	/* Redirected by the same rules an asset path is, since a class is named the same way */
+	{
+		FString Named = ObjectPath.Contains(TEXT(".")) ? ObjectPath : ObjectPath + TEXT(".") + ObjectName;
+
+		FRRedirects::Redirect(Named);
+
+		if (int32 Dot; Named.FindLastChar(TEXT('.'), Dot)) {
+			ObjectPath = Named.Left(Dot);
+			ObjectName = Named.RightChop(Dot + 1);
+
+			/* A blueprint names its generated class, the asset with _C after it */
+			if (!ObjectPath.Contains(TEXT("/Script/")) && !ObjectName.EndsWith(TEXT("_C"))) {
+				ObjectPath = Named;
+			}
+		}
+	}
 
 	/* It's a C++ class if it has Script in it */
 	if (ObjectPath.Contains("/Script/")) {
@@ -150,7 +217,9 @@ inline UClass* LoadClass(const TSharedPtr<FJsonObject>& SuperStruct) {
 	 * It reaches back as far as it needs to. A parent that is itself a blueprint asks for its own
 	 * parent as it is read, and the chain ends where it meets a class written in C++, which is
 	 * already here and never asked for. */
-	if (TToolImportFromPath::Import(ObjectPath)) {
+	/* Only where the project has not got it: one that is here and did not answer is written over every time anything names it */
+
+	if (!PackageHoldsAsset(ObjectPath) && TToolImportFromPath::Import(ObjectPath)) {
 		return LoadBlueprintClass(ObjectPath);
 	}
 

@@ -19,6 +19,7 @@
 #include "Modules/Cloud/Cloud.h"
 #include "Modules/Cloud/Tools/MeshGeometry.h"
 #include "Modules/Cloud/Tools/SkeletalMeshData.h"
+#include "Modules/Cloud/Tools/ClothingData.h"
 
 #include "Engine/SkeletalMesh.h"
 #include "Animation/Skeleton.h"
@@ -53,7 +54,7 @@ namespace {
 	const TArray<UMorphTarget*>& MeshMorphTargets(const USkeletalMesh* Mesh) { return Mesh->MorphTargets; }
 #endif
 
-#if UE4_25_BELOW
+#if UE4_24_BELOW
 	FSkeletalMeshLODModel* MeshLodModel(const USkeletalMesh* Mesh, const int32 Lod) {
 		FSkeletalMeshModel* Model = Mesh->GetImportedModel();
 
@@ -807,12 +808,22 @@ bool ISkeletalMeshImporter::Import() {
 	TSkeletalMeshData MeshData;
 	MeshData.Process(SkeletalMesh, GetContainer()->JsonObjects);
 
+	/* Cloth lives inside the mesh rather than in a package of its own, so nothing else would fetch
+	 * it. Asked for only where the mesh says it has some, since the tool reports a mesh without any
+	 * as a failure and most meshes have none. Run after the build, which is what gives it the
+	 * imported model its sections are bound through. */
+	if (GetAssetData()->HasField(TEXT("MeshClothingAssets"))) {
+		TClothingData ClothingData;
+		ClothingData.Process(SkeletalMesh, GetContainer()->JsonObjects);
+	}
+
 	/* Dropped to the best LOD the mesh has, rather than wherever the game's quality settings
 	 * started it drawing */
 	if (GetSettings()->AssetSettings.Mesh.IgnoreMinQualityLevelLODDefault) {
 		SetMeshMinLod(SkeletalMesh, FPerPlatformInt(0));
 
-#if ENGINE_UE5
+/* A MinLOD per quality level, rather than per platform, arrived in 5.1 */
+#if UE5_1_BEYOND
 		FPerQualityLevelInt MinQualityLevelLod = SkeletalMesh->GetQualityLevelMinLod();
 
 		MinQualityLevelLod.Default = 0;

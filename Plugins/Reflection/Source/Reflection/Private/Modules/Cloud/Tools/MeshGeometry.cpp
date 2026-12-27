@@ -312,7 +312,7 @@ int32 TMeshGeometry::RebuildLodModels(USkeletalMesh* SkeletalMesh, const TShared
 		 * anything that later asks the LOD what it was made from still has an answer. */
 		/* 4.26 moved the imported data off the LOD model and onto the mesh, one version before the
 		 * mesh learned to build a LOD out of it. */
-#if UE4_25_BELOW
+#if UE4_24_BELOW
 		ImportedModel->LODModels[LodIndex].RawSkeletalMeshBulkData.SaveRawMesh(ImportData);
 #else
 		SkeletalMesh->SaveLODImportedData(LodIndex, ImportData);
@@ -425,7 +425,7 @@ void TMeshGeometry::Process(UObject* Object, const TArray<TSharedPtr<FJsonValue>
 		FText::FromString("Reflected Mesh Geometry: " + SkeletalMesh->GetName()),
 		FText::FromString(FString::Printf(TEXT("%d LOD(s) rebuilt"), RebuiltLods)),
 		3.5f,
-		FAppStyle::Get().GetBrush("PhysicsAssetEditor.EnableCollision.Small"),
+		FAppStyle::Get().GetBrush("PhysicsAssetEditor.EnableCollision"),
 		RebuiltLods > 0 ? SNotificationItem::CS_Success : SNotificationItem::CS_Fail,
 		false,
 		310.0f
