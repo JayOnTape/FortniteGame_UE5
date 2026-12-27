@@ -18,7 +18,7 @@ This is a fork of the incomplete **"Fortnite UE5 Remake"** by **[Project164]([ht
   - Switched most variables to Property Access
   
 - Correctly scaled Player Skeleton
-- Replication
+- Replication (Everything included is replicated)
 
 # Credits:
 
